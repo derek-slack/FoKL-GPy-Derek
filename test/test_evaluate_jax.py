@@ -26,7 +26,7 @@ def test_jax_matches_numpy_evaluate_for_each_kernel(kernel):
     idx = np.arange(20, 60)
     X = model.design_matrix(model.prepare_inputs(None))
     reference = model.evaluate_draws(X, model.betas, idx)
-    got = np.asarray(jax_evaluate(model)(np.asarray(model.inputs), model.betas[idx]))
+    got = np.asarray(jax_evaluate(model)(np.asarray(model.inputs), model.betas[idx], normalized=True))
     assert got.shape == reference.shape
     assert np.allclose(got, reference, rtol=0, atol=1e-12)
 
@@ -36,7 +36,7 @@ def test_jax_handles_a_single_input_model():
     idx = np.arange(20, 40)
     X = model.design_matrix(model.prepare_inputs(None))
     reference = model.evaluate_draws(X, model.betas, idx)
-    got = np.asarray(jax_evaluate(model)(np.asarray(model.inputs), model.betas[idx]))
+    got = np.asarray(jax_evaluate(model)(np.asarray(model.inputs), model.betas[idx], normalized=True))
     assert np.allclose(got, reference, rtol=0, atol=1e-12)
 
 
@@ -45,12 +45,12 @@ def test_jax_evaluator_is_pure_and_repeatable():
     f = jax_evaluate(model)
     x = np.asarray(model.inputs)
     b = model.betas[20:40]
-    first = np.asarray(f(x, b))
-    second = np.asarray(f(x, b))
+    first = np.asarray(f(x, b, normalized=True))
+    second = np.asarray(f(x, b, normalized=True))
     assert np.array_equal(first, second)
     # changing the model afterwards does not change an evaluator already built
     model.betas = model.betas * 0.0
-    assert np.array_equal(np.asarray(f(x, b)), first)
+    assert np.array_equal(np.asarray(f(x, b, normalized=True)), first)
 
 
 @pytest.mark.parametrize("kernel", ["Cubic Splines", "Bernoulli Polynomials"])
@@ -62,7 +62,7 @@ def test_gradient_with_respect_to_betas_matches_finite_differences(kernel):
 
     def loss(b):
         # a scalar function of a single draw's coefficients: the sum of predictions
-        return jnp.sum(f(x, b))
+        return jnp.sum(f(x, b, normalized=True))
 
     grad = np.asarray(jax.grad(loss)(beta0))
     eps = 1e-6
@@ -97,8 +97,8 @@ def test_single_beta_returns_one_column():
     model = _fitted()
     jf = jax_evaluate(model)
     x = np.asarray(model.inputs)
-    one = np.asarray(jf(x, model.betas[30]))
-    many = np.asarray(jf(x, model.betas[[30]]))
+    one = np.asarray(jf(x, model.betas[30], normalized=True))
+    many = np.asarray(jf(x, model.betas[[30]], normalized=True))
     assert one.shape == (x.shape[0],)
     assert np.allclose(one, many[:, 0], rtol=0, atol=1e-14)
 
@@ -108,10 +108,10 @@ def test_changing_mtx_values_does_not_recompile():
     model = _fitted()
     jf = jax_evaluate(model)
     x = np.asarray(model.inputs)
-    jf(x, model.betas[20:30])
+    jf(x, model.betas[20:30], normalized=True)
     before = predict._cache_size()
     other = np.array([[2, 0], [0, 2]])
-    got = np.asarray(jf(x, model.betas[20:30], mtx=other))
+    got = np.asarray(jf(x, model.betas[20:30], mtx=other, normalized=True))
     assert predict._cache_size() == before  # same shapes, new values: no new compile
     model.mtx = other
     X = model.design_matrix(model.prepare_inputs(None), mtx=other)

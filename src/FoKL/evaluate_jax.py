@@ -18,6 +18,7 @@ import numpy as np
 
 CUBIC = 'Cubic Splines'
 BERNOULLI = 'Bernoulli Polynomials'
+KERNELS = (CUBIC, BERNOULLI)
 SEGMENTS = 499  # number of cubic segments on [0, 1] in the spline coefficients
 
 
@@ -87,26 +88,60 @@ def predict(kernel, phis, mtx, normputs, betas):
     return X @ betas.T
 
 
-def jax_evaluate(model):
+def jax_evaluate(source):
     """
-    Build the JAX evaluator for a fitted model: jf = jax_evaluate(model), then jf(inputs, params, mtx=None).
+    Build the JAX evaluator from a FoKLSpec or a fitted FoKL model:  jf = jax_evaluate(source), then
 
-    inputs : normalized inputs (n, n_inputs). Normalize with model.prepare_inputs or model.clean first.
-    params : one beta vector (n_terms+1,) -> returns (n,); or draws (M, n_terms+1) -> returns (n, M).
-    mtx    : interaction matrix (n_terms, n_inputs). Defaults to the model's. It is an argument, not a constant, so a
-             different mtx with the same shape reuses the compiled function (no recompile).
+        jf(inputs, params, mtx=None, normalized=False)
 
-    The kernel and basis coefficients are read once, here. jf reads nothing from the model, so it is a pure function of
-    its arguments: it can be jitted, differentiated and vmapped.
+    inputs     : (n, n_inputs). Physical inputs by default: they are normalized with the spec's bounds and clipped if
+                 'clip'. Pass normalized=True if the inputs are already in [0, 1] (e.g., model.inputs).
+    params     : one beta vector (n_terms+1,) -> (n,); or draws (M, n_terms+1) -> (n, M).
+    mtx        : interaction matrix; defaults to the spec's (or the model's). An argument, not a constant, so a
+                 different mtx with the same shape does not recompile.
+    The spec's link ('identity' or 'exp') is applied to the linear expansion.
+
+    The kernel, basis coefficients, bounds and link are read once, here. jf reads nothing from its source, so it is a
+    pure function of its arguments and can be jitted, differentiated and vmapped inside another JAX computation.
     """
-    kernel = model.kernel
-    phis = pack_phis(kernel, model.phis, model.kernels)
-    default_mtx = np.atleast_2d(np.asarray(model.mtx, dtype=np.int32))
+    from FoKL.spec import FoKLSpec, spec_from_model
+    if isinstance(source, FoKLSpec):
+        spec = source
+        phis = getKernels_phis(spec.kernel)
+    else:  # a fitted model: its own coefficients (an advanced user may have supplied others)
+        spec = spec_from_model(source)
+        phis = source.phis
+    kernel = spec.kernel
+    packed = pack_phis(kernel, phis, KERNELS)
+    default_mtx = np.atleast_2d(np.asarray(spec.mtx, dtype=np.int32))
+    lo = jnp.asarray([b[0] for b in spec.bounds])
+    span = jnp.asarray([b[1] - b[0] for b in spec.bounds])
+    clip = spec.clip
+    link = spec.link
 
-    def jf(inputs, params, mtx=None):
-        mtx = default_mtx if mtx is None else np.atleast_2d(np.asarray(mtx, dtype=np.int32))
+    def jf(inputs, params, mtx=None, normalized=False):
+        x = jnp.asarray(inputs)
+        if x.ndim == 1:
+            x = x[:, jnp.newaxis]
+        if not normalized:
+            x = (x - lo) / span
+            if clip:
+                x = jnp.clip(x, 0.0, 1.0)
+        mtx_ = default_mtx if mtx is None else np.atleast_2d(np.asarray(mtx, dtype=np.int32))
         params = jnp.asarray(params)
-        out = predict(kernel, phis, mtx, inputs, params)  # (n, M); a single beta is treated as M = 1
+        out = predict(kernel, packed, mtx_, x, params)  # (n, M); a single beta is treated as M = 1
+        if link == 'exp':
+            out = jnp.exp(out)
         return out[:, 0] if params.ndim == 1 else out
 
     return jf
+
+
+def getKernels_phis(kernel):
+    """Default basis coefficients for a kernel, from FoKL's kernel files."""
+    from FoKL import getKernels
+    if kernel == CUBIC:
+        return getKernels.sp500()
+    if kernel == BERNOULLI:
+        return getKernels.bernoulli()
+    raise ValueError(f"Kernel {kernel!r} is not supported by the JAX evaluator.")
