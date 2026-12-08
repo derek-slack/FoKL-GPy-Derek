@@ -78,7 +78,7 @@ def test_coverage3():
     model = FoKLRoutines.FoKL()
     
     betas, mtx, evs = model.fit(inputs, data, clean = True)
-    meen, bounds, rmse = model.coverage3()
+    meen, bounds = model.evaluate(ReturnBounds=True)
 
     assert len(meen) == 10 # ensures the meen array is the expected length (based on rows of data used)
     assert bounds.shape == (10, 2) # ensures bounds match the expected size (based on rows and columns of data used)
@@ -104,7 +104,7 @@ def test_routines_works_defaultparams(): #this is an integration test, it is the
 
     #tests for coverage3
 
-    meen, bounds, rmse = model.coverage3()
+    meen, bounds = model.evaluate(ReturnBounds=True)
 
     assert np.allclose(meen, meen_tested)
     assert len(meen) == 10
@@ -118,7 +118,7 @@ def test_routines_works_changedparams(): #this is an integration test, it is the
     model = FoKLRoutines.FoKL()\
     
     betas, mtx, evs = model.fit(inputs, data, aic=True, a=3, b=1.8, atau=17, btau=2100.5, tolerance=3, clean = True)
-    meen, bounds, rmse = model.coverage3()
+    meen, bounds = model.evaluate(ReturnBounds=True)
 
     #tests for fit
 

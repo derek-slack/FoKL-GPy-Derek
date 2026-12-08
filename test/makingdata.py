@@ -18,7 +18,7 @@ model = FoKLRoutines.FoKL()
    
 betas, mtx, evs = model.fit(inputs, data, clean = True) 
 
-meen, bounds, rmse = model.coverage3()
+meen, bounds = model.evaluate(ReturnBounds=True)
 
 np.savetxt("betas.csv", betas)
 np.savetxt("mtx.csv", mtx)
@@ -34,7 +34,7 @@ model = FoKLRoutines.FoKL()
    
 betas, mtx, evs = model.fit(inputs, data, aic=True, a=3, b=1.8, atau=17, btau=2100.5, tolerance=3, clean = True)
 
-meen, bounds, rmse = model.coverage3()
+meen, bounds = model.evaluate(ReturnBounds=True)
 
 np.savetxt("betasChange.csv", betas)
 np.savetxt("mtxChange.csv", mtx)

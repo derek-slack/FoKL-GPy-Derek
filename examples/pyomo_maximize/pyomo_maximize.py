@@ -56,7 +56,7 @@ def main():
         f.save(os.path.join(dir, 'pyomo_maximize.fokl'))
 
     # Plot to visualize dataset and model:
-    f.coverage3(plot=True, xlabel='t', xaxis=t, ylabel='y')
+    f.plot(xlabel='t', xaxis=t, ylabel='y')
 
     # Convert FoKL's GP model to Pyomo:
     scenarios = f.draws  # Pyomo 'scenarios' is synonym for FoKL 'draws'

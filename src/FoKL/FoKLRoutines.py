@@ -1,4 +1,7 @@
 from FoKL import getKernels
+from FoKL.samplers import SamplingProblem, get_sampler
+from FoKL._utils import _str_to_bool, _process_kwargs, _set_attributes, _merge_dicts
+from FoKL.cost_functions import get_cost
 import os
 import sys
 # # -----------------------------------------------------------------------
@@ -21,91 +24,6 @@ import pickle
 import copy
 
 
-def load(filename, directory=None):
-    """
-    Load a FoKL class from a file.
-
-    By default, 'directory' is the current working directory that contains the script calling this method. An absolute
-    or relative directory may be defined if the model to load is located elsewhere.
-
-    For simplicity, enter the returned output from 'self.save()' as the argument here, i.e., for 'filename'. Do this
-    while leaving 'directory' blank since 'filename' can simply include the directory itself.
-    """
-    if filename[-5::] != ".fokl":
-        filename = filename + ".fokl"
-
-    if directory is not None:
-        filepath = os.path.join(directory, filename)
-    else:
-        filepath = filename
-
-    file = open(filepath, "rb")
-    model = pickle.load(file)
-    file.close()
-
-    return model
-
-
-def _str_to_bool(s):
-    """Convert potential string (e.g., 'on'/'off') to boolean True/False. Intended to handle exceptions for keywords."""
-    if isinstance(s, str):
-        if s in ['yes', 'y', 'on', 'all', 'true', 'both']:
-            s = True
-        elif s in ['no', 'n', 'off', 'none', 'n/a', 'false']:
-            s = False
-        else:
-            warnings.warn(f"Could not understand string '{s}' as a boolean.", category=UserWarning)
-    elif s is None or not s:  # 'not s' for s == []
-        s = False
-    else:
-        try:
-            if s != 0:
-                s = True
-            else:
-                s = False
-        except:
-            warnings.warn(f"Could not convert non-string to a boolean.", category=UserWarning)
-    return s
-
-
-def _process_kwargs(default, user):
-    """Update default values with user-defined keyword arguments (kwargs), or simply check all kwargs are expected."""
-    if isinstance(default, dict):
-        expected = default.keys()
-        if isinstance(user, dict):
-            for kw in user.keys():
-                if kw not in expected:
-                    raise ValueError(f"Unexpected keyword argument: '{kw}'")
-                else:
-                    default[kw] = user[kw]
-        else:
-            raise ValueError("Input 'user' must be a dictionary formed by kwargs.")
-        return default
-    elif isinstance(default, list):  # then simply check for unexpected kwargs
-        for kw in user.keys():
-            if kw not in default:
-                raise ValueError(f"Unexpected keyword argument: '{kw}'")
-        return user
-    else:
-        raise ValueError("Input 'default' must be a dictionary or list.")
-
-
-def _set_attributes(self, attrs):
-    """Set items stored in Python dictionary 'attrs' as attributes of class."""
-    if isinstance(attrs, dict):
-        for key, value in attrs.items():
-            setattr(self, key, value)
-    else:
-        warnings.warn("Input must be a Python dictionary.")
-    return
-
-
-def _merge_dicts(d1, d2):
-    """Merge two dictionaries into single dictionary in a backward-compatible way. Values of d2 replace any shared variables in d1."""
-    d = d1.copy()
-    d.update(d2)
-    return d
-    
 
 class FoKL:
     def __init__(self, **kwargs):
@@ -165,6 +83,12 @@ class FoKL:
 
             - 'aic' is a boolean specifying the use of the aikaike information criterion.
 
+            - 'downselect' is a boolean. True lets forward selection drop terms whose removal lowers the evidence.
+                False only adds terms. Samplers that cannot drop terms (e.g., 'gibbs_update') never drop them.
+
+            - 'sampler' and 'sampler_options' choose how betas are drawn ('gibbs', 'hmc', or 'gibbs_update') and
+                the settings for that sampler. See the 'samplers' package.
+
         Default Values for Hyperparameters:
             - kernel     = 'Cubic Splines'
             - phis       = f(kernel)
@@ -182,6 +106,7 @@ class FoKL:
             - threshstda = 0.5
             - threshstdb = 2
             - aic        = False
+            - downselect = True
 
         Other Optional Inputs:
             - UserWarnings  == boolean to print user-warnings to the command terminal          == True (default)
@@ -190,7 +115,8 @@ class FoKL:
 
         # Store list of hyperparameters for easy reference later, if sweeping through values in functions such as fit:
         self.hypers = ['kernel', 'phis', 'relats_in', 'a', 'b', 'atau', 'btau', 'tolerance', 'burnin', 'draws',
-                       'gimmie', 'way3', 'threshav', 'threshstda', 'threshstdb', 'aic', 'update', 'built']
+                       'gimmie', 'way3', 'threshav', 'threshstda', 'threshstdb', 'aic', 'update', 'built', 'sampler',
+                       'sampler_options', 'downselect']
 
         # Store list of settings for easy reference later (namely, in 'clear'):
         self.settings = ['UserWarnings', 'ConsoleOutput']
@@ -210,12 +136,16 @@ class FoKL:
 
                     # Hyperparameters with Update:
                     'sigsqd0': 0.5, 'burn': 500, 'update': False, 'built' : False,
+                    # Sampler (see the 'samplers' package): 'gibbs' (default), 'hmc', or 'gibbs_update'
+                    'sampler': 'gibbs', 'sampler_options': None,
+                    # Forward selection: drop terms when that lowers the evidence (only if the sampler allows it)
+                    'downselect': True,
 
                    # Other:
                    'UserWarnings': True, 'ConsoleOutput': True
                    }
         current = _process_kwargs(default, kwargs)  # = default, but updated by any user kwargs
-        for boolean in ['gimmie', 'way3', 'aic', 'UserWarnings', 'ConsoleOutput']:
+        for boolean in ['gimmie', 'way3', 'aic', 'downselect', 'UserWarnings', 'ConsoleOutput']:
             if not (current[boolean] is False or current[boolean] is True):
                 current[boolean] = _str_to_bool(current[boolean])
 
@@ -242,6 +172,8 @@ class FoKL:
         # Store values as class attributes:
         for key, value in current.items():
             setattr(self, key, value)
+
+        self._check_sampler_choice()
 
         self.setnos = None # draw random selection
 
@@ -848,53 +780,103 @@ class FoKL:
 
         return basis
 
-    def evaluate(self, inputs=None, betas=None, mtx=None, draws = None, **kwargs):
+    def evaluate(self, inputs=None, betas=None, mtx=None, draws=None, draw_idx=None, **kwargs):
         """
-        Evaluate the FoKL model for provided inputs and (optionally) calculate bounds. Note 'evaluate_fokl' may be a
-        more accurate name so as not to confuse this function with 'evaluate_basis', but it is unexpected for a user to
-        call 'evaluate_basis' so this function is simply named 'evaluate'.
+        Evaluate the model at 'inputs' and (optionally) calculate bounds, or the Jacobian with respect to the betas.
 
-        Input:
-            inputs == input variable(s) at which to evaluate the FoKL model == self.inputs (default)
+        Inputs:
+            inputs         == input variable(s) at which to evaluate the model                  == self.inputs (default)
+            betas          == coefficients defining the model                                  == self.betas (default)
+            mtx            == interaction matrix defining the model                            == self.mtx (default)
+            draw_idx       == row indices of 'betas' to average over (e.g., np.arange(burnin, len(betas)) to drop
+                              burn-in draws)                                                    == model default
+            draws          == alias for the last 'draws' rows of 'betas'                       == None (default)
 
-        Optional Inputs:
-            betas          == coefficients defining FoKL model                                                          == self.betas (default)
-            mtx            == interaction matrix defining FoKL model                                                    == self.mtx (default)
-            minmax         == [min, max] of inputs used for normalization                                               == None (default)
-            draws          == number of beta terms used                                                                 == self.draws (default)
-            clean          == boolean to automatically normalize and format 'inputs'                                    == False (default)
-            ReturnBounds   == boolean to return confidence bounds as second output                                      == False (default)
-            ReturnJacobian == boolean to return Jacobian of FoKL model with respect to beta coefficients as only output == False (default)
+        Keyword inputs:
+            clean          == True to normalize and format 'inputs' with the model's normalization  == False (default)
+            ReturnBounds   == True to also return the 95% confidence bounds                         == False (default)
+            ReturnJacobian == True to return the Jacobian with respect to the betas only            == False (default)
+            minmax, pillow, pillow_type, normalize, AutoTranspose, SingleInstance, bit, train
+                           == options for cleaning, used only when clean=True
+
+        Model default for 'draw_idx': every row of 'betas', except that the burn-in rows (see '_burnin_rows') are
+        dropped when the model keeps them.
         """
-        # Check if self.minmax exists before including it in defaults
+        options = {'ReturnBounds': False, 'ReturnJacobian': False, 'clean': False,
+                   '_suppress_normalization_warning': False}
+        opts = _process_kwargs(dict(options), {k: v for k, v in kwargs.items() if k in options})
+        clean_kwargs = {k: v for k, v in kwargs.items() if k not in options}
+        opts['clean'] = _str_to_bool(opts['clean'])
+        opts['ReturnBounds'] = _str_to_bool(opts['ReturnBounds'])
+        if opts['ReturnBounds'] and opts['ReturnJacobian']:
+            warnings.warn("Jacobian was requested, so 'ReturnBounds' has no effect. The Jacobian does not have confidence "
+                          "bounds, because it is independent of beta draws. Ignoring 'ReturnBounds'.")
+
+        betas, draw_idx = self._resolve_draws(betas, draws, draw_idx)
+        if draw_idx.size < 40 and opts['ReturnBounds']:
+            warnings.warn("'draws' must be greater than or equal to 40 to calculate 95% confidence interval bounds.'.")
+        if opts['ReturnJacobian']:
+            normputs = self.prepare_inputs(inputs, opts['clean'], clean_kwargs)
+            return self.design_matrix(normputs, mtx, n_cols=np.shape(betas)[1])  # J = dy/dbeta
+        modells = self._predict_draws(inputs, betas, draw_idx, mtx, opts['clean'], clean_kwargs)
+        return self.summarize(modells, opts['ReturnBounds'])
+
+    def _resolve_draws(self, betas=None, draws=None, draw_idx=None):
+        """
+        Returns (betas, draw_idx): the coefficients to use and the integer rows of them to average over. 'draw_idx' is
+        given explicitly, or it is the last 'draws' rows, or by default every row except burn-in (see 'evaluate').
+        """
+        if betas is None:  # default
+            betas = self.betas
+            default_rows = np.arange(getattr(self, '_burnin_rows', 0), np.shape(betas)[0])
+        else:
+            default_rows = np.arange(np.shape(betas)[0])
+        n_rows = np.shape(betas)[0]
+        if draws is not None and draw_idx is not None:
+            raise ValueError("Give 'draw_idx' or 'draws', not both.")
+        if draws is not None:
+            if draws > n_rows:
+                raise ValueError(f"The number of draws: {draws}  exceeds the number of draws in betas: {n_rows}"
+                                 f", \n       draws must be < betas.")
+            draw_idx = np.arange(n_rows - draws, n_rows)
+        elif draw_idx is None:
+            draw_idx = default_rows
+        draw_idx = np.asarray(draw_idx, dtype=int).reshape(-1)
+        if draw_idx.size == 0 or draw_idx.min() < 0 or draw_idx.max() >= n_rows:
+            raise ValueError(f"'draw_idx' must be row indices of 'betas', between 0 and {n_rows - 1}.")
+        return betas, draw_idx
+
+    def _predict_draws(self, inputs, betas, draw_idx, mtx=None, clean=False, clean_kwargs=None):
+        """N x M matrix of predictions: one column per row 'draw_idx' of 'betas'."""
+        normputs = self.prepare_inputs(inputs, clean, clean_kwargs)
+        X = self.design_matrix(normputs, mtx, n_cols=np.shape(betas)[1])
+        return self.evaluate_draws(X, betas, draw_idx)
+
+    def prepare_inputs(self, inputs=None, clean=False, clean_kwargs=None):
+        """The inputs as normalized, formatted arrays. Uses the model's normalization unless 'clean' is False."""
         if not hasattr(self, 'minmax'):
             raise ValueError("To set minmax manually call model.minmax = ([input_min, input_max],[data_min, data_max],...)"
                 " or set clean=True to automtically define min and max from model.inputs")
-        # Process keywords:
-        default = {'minmax': None, 'draws': self.draws, 'clean': False, 'ReturnBounds': False, 'ReturnJacobian': False,  # for evaluate
-                   '_suppress_normalization_warning': False, 'betas': self.betas, 'mtx': self.mtx}  # if called from coverage3
-        default_for_clean = {'train': 1, 
+        default_for_clean = {'train': 1,
                              # For '_format':
                              'AutoTranspose': True, 'SingleInstance': False, 'bit': 64,
                              # For '_normalize':
                              'normalize': True, 'minmax': self.minmax, 'pillow': None, 'pillow_type': 'percent'}
-        current = _process_kwargs(_merge_dicts(default, default_for_clean), kwargs)
-        for boolean in ['clean', 'ReturnBounds']:
-            current[boolean] = _str_to_bool(current[boolean])
-        kwargs_to_clean = {}
-        for kwarg in default_for_clean.keys():
-            kwargs_to_clean.update({kwarg: current[kwarg]})  # store kwarg for clean here
-            del current[kwarg]  # delete kwarg for clean from current
-        if current['draws'] < 40 and current['ReturnBounds']:
-            warnings.warn("'draws' must be greater than or equal to 40 to calculate 95% confidence interval bounds.'.")
-        if betas is None:  # default
-            betas = self.betas 
-        if draws is None: # default
-            draws = self.draws
-        else: 
-            if betas.shape[0] < draws:
-                raise ValueError(f"The number of draws: {draws}  exceeds the number of draws in betas: {betas.shape[0]}"
-                                 f", \n       draws must be < betas.")
+        clean_kwargs = _process_kwargs(default_for_clean, dict(clean_kwargs or {}))
+        if inputs is None:  # default
+            if clean:
+                warnings.warn("Cleaning was already performed on default 'inputs', so overriding 'clean' to False.",
+                              category=UserWarning)
+            return np.array(self.inputs)
+        if clean:
+            return self.clean(inputs, kwargs_from_other=clean_kwargs)
+        return np.array(inputs)  # assume provided inputs are already formatted and normalized
+
+    def design_matrix(self, normputs, mtx=None, n_cols=None):
+        """
+        Basis-function products for each row of 'normputs' and each term of 'mtx', with the intercept first. This is
+        also the Jacobian of the model with respect to the betas.
+        """
         if mtx is None:  # default
             mtx = self.mtx
         else:  # user-defined mtx may need to be formatted
@@ -905,53 +887,23 @@ class FoKL:
                 mtx = mtx[np.newaxis, :]
                 warnings.warn("Assuming 'mtx' represents a single model. If meant to represent several models, then "
                               "explicitly enter a 2D numpy array where rows correspond to models.")
-        if current['ReturnBounds'] and current['ReturnJacobian']:
-            warnings.warn("Jacobian was requested, so 'ReturnBounds' has no effect. The Jacobian does not have confidence bounds, because it is independent of beta draws. Ignoring 'ReturnBounds'.")
-        
+
         phis = self.phis
-
-        # Automatically normalize and format inputs:
-        if inputs is None:  # default
-            inputs = self.inputs
-            if current['clean']:
-                warnings.warn("Cleaning was already performed on default 'inputs', so overriding 'clean' to False.",
-                              category=UserWarning)
-                current['clean'] = False
-        else:  # user-defined 'inputs'
-            if not current['clean']:  # assume provided inputs are already formatted and normalized
-                normputs = inputs
-                # if current['_suppress_normalization_warning'] is False:  # to suppress warning when evaluate called from coverage3
-                #     warnings.warn("User-provided 'inputs' but 'clean=False'. Subsequent errors may be solved by enabling automatic formatting and normalization of 'inputs' via 'clean=True'.", category=UserWarning)
-        if current['clean']:
-            normputs = self.clean(inputs, kwargs_from_other=kwargs_to_clean)
-        elif inputs is None:
-            normputs = self.inputs
-        else:
-            normputs = np.array(inputs)
-
-        m, mbets = np.shape(betas)  # Size of betas
-        n = np.shape(normputs)[0] # Size of normalized inputs
-        mputs = int(np.size(normputs)/n)
-
-        if self.setnos is None:
-            setnos = np.random.choice(m,draws,replace=False) # random draw selection
-            self.setnos = setnos
-        else:
-            setnos = self.setnos
-
-        if draws == 1: 
-            setnos = [0]
-        X = np.zeros((n, mbets))
         normputs = np.asarray(normputs)
+        n = np.shape(normputs)[0]  # Size of normalized inputs
+        mputs = int(np.size(normputs) / n)
+        if n_cols is None:
+            n_cols = np.shape(mtx)[0] + 1
 
         if self.kernel == self.kernels[0]:  # == 'Cubic Splines':
-            _, phind, xsm = self._inputs_to_phind(normputs)  # ..., phis=self.phis, kernel=self.kernel) already true
+            _, phind, xsm = self._inputs_to_phind(normputs)
         elif self.kernel == self.kernels[1]:  # == 'Bernoulli Polynomials':
             phind = None
             xsm = normputs
 
+        X = np.zeros((n, n_cols))
         for i in range(n):
-            for j in range(1, mbets):
+            for j in range(1, n_cols):
                 phi = 1
                 for k in range(mputs):
                     num = mtx[j - 1, k]
@@ -962,286 +914,226 @@ class FoKL:
                         elif self.kernel == self.kernels[1]:  # == 'Bernoulli Polynomials':
                             coeffs = phis[nid]  # coefficients for bernoulli
                         phi *= self.evaluate_basis(coeffs, xsm[i, k])  # multiplies phi(x0)*phi(x1)*etc.
-
                 X[i, j] = phi
-
         X[:, 0] = np.ones((n,))
+        return X
 
-        # Currently, 'X' is just the interaction terms (i.e., phi interactions), with the first column ('beta0') as ones.
-        # This happens to be the same as the FoKL model's Jacobian with respect to the betas, so return output now if Jacobian was requested:
-        if current['ReturnJacobian'] == True:
-            return X  # return Jacobian, J = dy/dbeta
+    def evaluate_draws(self, X, betas, draw_idx):
+        """N x M matrix: column i is the model evaluated with the coefficients in row draw_idx[i] of 'betas'."""
+        n = np.shape(X)[0]
+        modells = np.zeros((n, len(draw_idx)))
+        for i in range(len(draw_idx)):
+            modells[:, i] = np.transpose(np.matmul(X, np.transpose(np.array(betas[draw_idx[i], :]))))
+        return modells
 
-        # Factor in beta coefficient sets (because each draw is a set of betas) to 'X', then average draws:
-        modells = np.zeros((n, draws))  # note n == np.shape(data)[0] if data != 'ignore'
-        for i in range(draws):
-            modells[:, i] = np.transpose(np.matmul(X, np.transpose(np.array(betas[setnos[i], :]))))
+    def summarize(self, modells, ReturnBounds=False):
+        """Mean over the draws, and the 95% bounds (2.5th and 97.5th percentiles) if 'ReturnBounds'."""
         mean = np.mean(modells, 1)
-
-        if current['ReturnBounds'] == True:
-            bounds = np.zeros((n, 2))  # note n == np.shape(data)[0] if data != 'ignore'
-            cut = int(np.floor(draws * 0.025) + 1)
-            for i in range(n):  # note n == np.shape(data)[0] if data != 'ignore'
-                drawset = np.sort(modells[i, :])
-                bounds[i, 0] = drawset[cut]
-                bounds[i, 1] = drawset[draws - cut]
-            return mean, bounds
-        else:
+        if not ReturnBounds:
             return mean
+        n, draws = np.shape(modells)
+        bounds = np.zeros((n, 2))
+        cut = int(np.floor(draws * 0.025) + 1)
+        for i in range(n):
+            drawset = np.sort(modells[i, :])
+            bounds[i, 0] = drawset[cut]
+            bounds[i, 1] = drawset[draws - cut]
+        return mean, bounds
 
-    def coverage3(self, **kwargs):
+    def plot(self, inputs=None, data=None, draw_idx=None, betas=None, sort=False, xaxis=False, bounds=True,
+             labels=True, xlabel='Index', ylabel='Data', title='FoKL', legend=True, LegendLabelFoKL='FoKL',
+             LegendLabelData='Data', LegendLabelBounds='Bounds', PlotTypeFoKL='b', PlotSizeFoKL=2,
+             PlotTypeBounds='k--', PlotSizeBounds=2, PlotTypeData='ro', PlotSizeData=2):
         """
-        For validation testing of FoKL model. Default functionality is to evaluate all inputs (i.e., train+test sets).
-        Returned is the predicted output 'mean', confidence bounds 'bounds', and root mean square error 'rmse'. A plot
-        may be returned by calling 'coverage3(plot=1)'; or, for a potentially more meaningful plot in terms of judging
-        accuracy, 'coverage3(plot='sorted')' plots the data in increasing value.
+        Plot the model mean with its confidence bounds (from 'evaluate') against the data. Defaults are the training
+        inputs and data. Pass 'data=False' to plot the model alone.
 
-        Optional inputs for numerical evaluation of model:
-            inputs == normalized and properly formatted inputs to evaluate              == self.inputs (default)
-            data   == properly formatted data outputs to use for validating predictions == self.data (default)
-            draws  == number of beta terms used                                         == self.draws (default)
-
-        Optional inputs for basic plot controls:
-            plot              == binary for generating plot, or 'sorted' for plot of ordered data == False (default)
-            bounds            == binary for plotting bounds                                       == True (default)
-            xaxis             == integer indexing the input variable to plot along the x-axis     == indices (default)
-            labels            == binary for adding labels to plot                                 == True (default)
-            xlabel            == string for x-axis label                                          == 'Index' (default)
-            ylabel            == string for y-axis label                                          == 'Data' (default)
-            title             == string for plot title                                            == 'FoKL' (default)
-            legend            == binary for adding legend to plot                                 == True (default)
-            LegendLabelFoKL   == string for FoKL's label in legend                                == 'FoKL' (default)
-            LegendLabelData   == string for Data's label in legend                                == 'Data' (default)
-            LegendLabelBounds == string for Bounds's label in legend                              == 'Bounds' (default)
-
-        Optional inputs for detailed plot controls:
-            PlotTypeFoKL   == string for FoKL's color and line type  == 'b' (default)
-            PlotSizeFoKL   == scalar for FoKL's line size            == 2 (default)
-            PlotTypeBounds == string for Bounds' color and line type == 'k--' (default)
-            PlotSizeBounds == scalar for Bounds' line size           == 2 (default)
-            PlotTypeData   == string for Data's color and line type  == 'ro' (default)
-            PlotSizeData   == scalar for Data's line size            == 2 (default)
-
-        Return Outputs:
-            mean   == predicted output values for each indexed input
-            bounds == confidence interval for each predicted output value
-            rmse   == root mean squared deviation (RMSE) of prediction versus known data
+        Optional inputs:
+            inputs   == normalized and formatted inputs to evaluate                == self.inputs (default)
+            data     == data to plot alongside the model (False to omit)           == self.data (default)
+            draw_idx == rows of 'betas' to average over (see 'evaluate')           == model default
+            betas    == coefficients to use instead of the model's                 == self.betas (default)
+            sort     == True to plot points in increasing order of 'data'          == False (default)
+            xaxis    == integer indexing the input variable for the x-axis, or a vector aligned with 'inputs'
+                        (False plots the indices)                                  == False (default)
+            bounds   == True to plot the confidence bounds                         == True (default)
+            labels, xlabel, ylabel, title, legend, LegendLabelFoKL, LegendLabelData, LegendLabelBounds
+                     == plot labels and legend                                     == see signature
+            PlotTypeFoKL, PlotSizeFoKL, PlotTypeBounds, PlotSizeBounds, PlotTypeData, PlotSizeData
+                     == colors, line types, and sizes                              == see signature
         """
-        try:
-            draws = self.draws
-        except:
-            raise ValueError("self.draws is undefined, specify number of draws to evaluate as kwarg: draws = ")
-        # Process keywords:
-        default = {
-            # For numerical evaluation of model:
-            'inputs': None, 'data': None, 'draws': self.draws, 'betas': self.betas,
+        if inputs is None:
+            inputs = self.inputs
+        if data is None:
+            data = self.data
 
-            # For basic plot controls:
-            'plot': False, 'bounds': True, 'xaxis': False, 'labels': True, 'xlabel': 'Index', 'ylabel': 'Data',
-            'title': 'FoKL', 'legend': True, 'LegendLabelFoKL': 'FoKL', 'LegendLabelData': 'Data',
-            'LegendLabelBounds': 'Bounds', 'ReturnBounds': True,
-
-            # For detailed plot controls:
-            'PlotTypeFoKL': 'b', 'PlotSizeFoKL': 2, 'PlotTypeBounds': 'k--', 'PlotSizeBounds': 2, 'PlotTypeData': 'ro',
-            'PlotSizeData': 2
-        }
-        current = _process_kwargs(default, kwargs)
-        if isinstance(current['plot'], str):
-            if current['plot'].lower() in ['sort', 'sorted', 'order', 'ordered']:
-                current['plot'] = 'sorted'
-                if current['xlabel'] == 'Index':  # if default value
-                    current['xlabel'] = 'Index (Sorted)'
-            else:
-                warnings.warn("Keyword input 'plot' is limited to True, False, or 'sorted'.", category=UserWarning)
-                current['plot'] = False
-        else:
-            current['plot'] = _str_to_bool(current['plot'])
-        for boolean in ['bounds', 'labels', 'legend']:
-            current[boolean] = _str_to_bool(current[boolean])
-        if current['labels']:
-            for label in ['xlabel', 'ylabel', 'title']:  # check all labels are strings
-                if current[label] and not isinstance(current[label], str):
-                    current[label] = str(current[label])  # convert numbers to strings if needed (e.g., title=3)
-
-        # Check for and warn about potential issues with user's 'input'/'data' combinations:
-        if current['plot']:
-            warn_plot = ' and ignoring plot.'
-        else:
-            warn_plot = '.'
-        flip = [1, 0]
-        flop = ['inputs', 'data']
-        for i in range(2):
-            j = flip[i]  # [i, j] = [[0, 1], [1, 0]]
-            if current[flop[i]] is not None and current[flop[j]] is None:  # then data does not correspond to inputs
-                warnings.warn(f"Keyword argument '{flop[j]}' should be defined to align with user-defined '{flop[i]}'. "
-                              f"Ignoring RMSE calculation{warn_plot}", category=UserWarning)
-                current['data'] = False  # ignore data when plotting and calculating RMSE
-        if current['data'] is False and current['plot'] == 'sorted':
+        # Check for and warn about potential issues with user's 'inputs'/'data' combinations:
+        if data is not False and np.shape(data)[0] != np.shape(inputs)[0]:
+            warnings.warn("'data' must have one row per row of 'inputs'. Plotting without data.", category=UserWarning)
+            data = False
+        if sort and data is False:
             warnings.warn("Keyword argument 'data' must correspond with 'inputs' if requesting a sorted plot. "
                           "Returning a regular plot instead.", category=UserWarning)
-            current['plot'] = True  # regular plot
+            sort = False
+        xlabel = 'Index (Sorted)' if (sort and xlabel == 'Index') else xlabel
+        if labels:  # check all labels are strings
+            xlabel, ylabel, title = [str(x) if x else x for x in (xlabel, ylabel, title)]
 
-        # Define 'inputs' and 'data' if default (defined here instead of in 'default' to avoid lag for large datasets):
-        if current['inputs'] is None:
-            current['inputs'] = self.inputs
-        if current['data'] is None:
-            current['data'] = self.data
+        mean, bounds_ = self.evaluate(inputs, betas=betas, draw_idx=draw_idx, ReturnBounds=True,
+                                      _suppress_normalization_warning=True)
+        n = np.shape(inputs)[0]
 
-        def check_xaxis(current):
-            """If plotting, check if length of user-defined x-axis aligns with length of inputs."""
-            if current['xaxis'] is not False and not isinstance(current['xaxis'], int):  # then assume vector
-                warn_xaxis = []
-                l_xaxis = len(current['xaxis'])
-                try:  # because shape any type of inputs is unknown, try lengths of different orientations
-                    if l_xaxis != np.shape(current['inputs'])[0] and l_xaxis != np.shape(current['inputs'])[1]:
-                        warn_xaxis.append(True)
-                except:
-                    warn_xaxis = warn_xaxis  # do nothing
-                try:
-                    if l_xaxis != np.shape(current['inputs'])[0]:
-                        warn_xaxis.append(True)
-                except:
-                    warn_xaxis = warn_xaxis  # do nothing
-                try:
-                    if l_xaxis != len(current['inputs']):
-                        warn_xaxis.append(True)
-                except:
-                    warn_xaxis = warn_xaxis  # do nothing
-                if any(warn_xaxis):  # then vectors do not align
-                    warnings.warn("Keyword argument 'xaxis' is limited to an integer indexing the input variable to "
-                                  "plot along the x-axis (e.g., 0, 1, 2, etc.) or to a vector corresponding to 'data'. "
-                                  "Leave blank (i.e., False) to plot indices along the x-axis.", category=UserWarning)
-                    current['xaxis'] = False
-            return current['xaxis']
+        # x-axis: indices by default, or an input variable un-normalized, or a user vector
+        def check_xaxis():
+            """Use the user's x-axis only if it can be aligned with 'inputs'; otherwise warn and use indices."""
+            if xaxis is False or isinstance(xaxis, int):
+                return xaxis
+            if len(xaxis) != n:
+                warnings.warn("Keyword argument 'xaxis' is limited to an integer indexing the input variable to plot "
+                              "along the x-axis or to a vector aligned with 'inputs'. Plotting indices instead.",
+                              category=UserWarning)
+                return False
+            return xaxis
 
-        # Define local variables:
-        normputs = current['inputs']  # assumes inputs are normalized and formatted correctly
-        data = current['data']
-        draws = current['draws']
-        if draws > np.shape(current['betas'])[0]:
-            raise ValueError(f"Number of draws called ({draws}) exceeds number of rows of betas ({np.shape(current['betas'])[0]}) ")
-        if current['ReturnBounds'] == True:
-            mean, bounds = self.evaluate(normputs, betas=current['betas'], draws=draws, ReturnBounds=1, _suppress_normalization_warning=True)
-        else: 
-            mean = self.evaluate(normputs, betas=current['betas'], draws=draws, ReturnBounds=0, _suppress_normalization_warning=True)
+        xax = check_xaxis()
+        if xax is False:
+            plt_x = np.linspace(0, n - 1, n)  # indices
+        elif isinstance(xax, int):
+            try:
+                normputs_np = np.array(inputs)  # in case list
+                min_, max_ = self.minmax[xax][0], self.minmax[xax][1]
+                plt_x = normputs_np[:, xax] * (max_ - min_) + min_  # un-normalized vector for x-axis
+            except Exception:
+                warnings.warn(f"Keyword argument 'xaxis'={xax} failed to index 'inputs'. Plotting indices instead.",
+                              category=UserWarning)
+                plt_x = np.linspace(0, n - 1, n)
+        else:
+            plt_x = np.asarray(xax)
 
-        n, mputs = np.shape(normputs)  # Size of normalized inputs ... calculated in 'evaluate' but not returned
+        if sort:
+            sort_id = np.argsort(np.squeeze(data))
+            plt_mean, plt_bounds, plt_data = mean[sort_id], bounds_[sort_id], data[sort_id]
+        else:
+            plt_mean, plt_bounds, plt_data = mean, bounds_, data
 
-        if current['plot']:  # if user requested a plot
-            current['xaxis'] = check_xaxis(current)  # check if custom xaxis can be plotted, else plot indices
-            if current['xaxis'] is False:  # if default then plot indices
-                plt_x = np.linspace(0, n - 1, n)  # indices
-            elif isinstance(current['xaxis'], int):  # if user-defined but not a vector
-                try:
-                    normputs_np = np.array(normputs)  # in case list
-                    min = self.minmax[current['xaxis']][0]
-                    max = self.minmax[current['xaxis']][1]
-                    plt_x = normputs_np[:, current['xaxis']] * (max - min) + min  # un-normalized vector for x-axis
-                except:
-                    warnings.warn(f"Keyword argument 'xaxis'={current['xaxis']} failed to index 'inputs'. Plotting indices instead.",
-                                  category=UserWarning)
-                    plt_x = np.linspace(0, n - 1, n)  # indices
-            else:
-                plt_x = current['xaxis']  # user provided vector for xaxis
-
-            if current['plot'] == 'sorted':  # if user requested a sorted plot
-                sort_id = np.argsort(np.squeeze(data))
-                plt_mean = mean[sort_id]
-                plt_bounds = bounds[sort_id]
-                plt_data = data[sort_id]
-            else:  # elif current['plot'] is True:
-                if current['ReturnBounds'] == True:
-                    plt_mean = mean
-                    plt_data = data
-                    plt_bounds = bounds
-                else: 
-                    plt_mean = mean
-                    plt_data = data
-
-            if current['ReturnBounds'] == True:
-                plt.figure()
-                plt.plot(plt_x, plt_mean, current['PlotTypeFoKL'], linewidth=current['PlotSizeFoKL'],
-                         label=current['LegendLabelFoKL'])
-                if data is not False:
-                    plt.plot(plt_x, plt_data, current['PlotTypeData'], markersize=current['PlotSizeData'],
-                             label=current['LegendLabelData'])
-                if current['bounds']:
-                    plt.plot(plt_x, plt_bounds[:, 0], current['PlotTypeBounds'], linewidth=current['PlotSizeBounds'],
-                             label=current['LegendLabelBounds'])
-                    plt.plot(plt_x, plt_bounds[:, 1], current['PlotTypeBounds'], linewidth=current['PlotSizeBounds'])
-                if current['labels']:
-                    if current['xlabel']:
-                        plt.xlabel(current['xlabel'])
-                    if current['ylabel']:
-                        plt.ylabel(current['ylabel'])
-                    if current['title']:
-                        plt.title(current['title'])
-                if current['legend']:
-                    plt.legend()
-
-                plt.show()
-            else: 
-                plt.figure()
-                plt.plot(plt_x, plt_mean, current['PlotTypeFoKL'], linewidth=current['PlotSizeFoKL'],
-                         label=current['LegendLabelFoKL'])
-                if data is not False:
-                    plt.plot(plt_x, plt_data, current['PlotTypeData'], markersize=current['PlotSizeData'],
-                             label=current['LegendLabelData'])
-                if current['labels']:
-                    if current['xlabel']:
-                        plt.xlabel(current['xlabel'])
-                    if current['ylabel']:
-                        plt.ylabel(current['ylabel'])
-                    if current['title']:
-                        plt.title(current['title'])
-                if current['legend']:
-                    plt.legend()
-
-                plt.show()
-
+        plt.figure()
+        plt.plot(plt_x, plt_mean, PlotTypeFoKL, linewidth=PlotSizeFoKL, label=LegendLabelFoKL)
         if data is not False:
-            rmse = np.sqrt(np.mean(mean - data) ** 2)
-        else:
-            rmse = []
+            plt.plot(plt_x, plt_data, PlotTypeData, markersize=PlotSizeData, label=LegendLabelData)
+        if bounds:
+            plt.plot(plt_x, plt_bounds[:, 0], PlotTypeBounds, linewidth=PlotSizeBounds, label=LegendLabelBounds)
+            plt.plot(plt_x, plt_bounds[:, 1], PlotTypeBounds, linewidth=PlotSizeBounds)
+        if labels:
+            if xlabel:
+                plt.xlabel(xlabel)
+            if ylabel:
+                plt.ylabel(ylabel)
+            if title:
+                plt.title(title)
+        if legend:
+            plt.legend()
+        plt.show()
 
-        if current['ReturnBounds'] == True:
-            return mean, bounds, rmse
-        else:
-            return mean, rmse
-
-    def fit(self, inputs=None, data=None, **kwargs):
+    def score(self, cost='rmse', inputs=None, data=None, draw_idx=None, betas=None):
         """
-        For fitting model to known inputs and data (i.e., training of model).
+        Compare the model with data using a cost function from 'FoKL.cost_functions' (e.g., 'rmse', 'coverage', 'nll').
+        Defaults are the training inputs and data. Returns None if 'data' is False.
 
-        Inputs:
-            inputs == NxM matrix of independent (or non-linearly dependent) 'x' variables for fitting f(x1, ..., xM)
-            data   == Nx1 vector of dependent variable to create model for predicting the value of f(x1, ..., xM)
-
-        Keyword Inputs (for fit):
-            clean         == boolean to perform automatic cleaning and formatting               == False (default)
-            ConsoleOutput == boolean to print [ind, ev] to console during FoKL model generation == True (default)
-
-        See 'clean' for additional keyword inputs, which may be entered here.
-
-        Return Outputs:
-            'betas' are a draw (after burn-in) from the posterior distribution of coefficients: matrix, with rows
-            corresponding to draws and columns corresponding to terms in the GP.
-
-            'mtx' is the basis function interaction matrix from the
-            best model: matrix, with rows corresponding to terms in the GP (and thus to the
-            columns of 'betas' and columns corresponding to inputs. a given entry in the
-            matrix gives the order of the basis function appearing in a given term in the GP.
-            all basis functions indicated on a given row are multiplied together.
-            a zero indicates no basis function from a given input is present in a given term
-
-            'ev' is a vector of BIC values from all of the models
-            evaluated
-
-        Added Attributes:
-            - Various ... please see description of 'clean()'
+        Costs that need the draws ('nll') use the sigsqd of each draw, so they are only available for the model's own
+        betas (not a user-supplied 'betas').
         """
+        if inputs is None:
+            inputs = self.inputs
+        if data is None:
+            data = self.data
+        if data is False:
+            return None
+        cost_fn = get_cost(cost)
+        if cost_fn.needs_draws and (betas is not None or getattr(self, 'sigs', None) is None):
+            raise ValueError(f"The '{cost_fn.name}' cost needs the sigsqd of each draw, which is only available for "
+                             "the model's own betas after 'fit'.")
+        betas, idx = self._resolve_draws(betas, draw_idx=draw_idx)
+        modells = self._predict_draws(inputs, betas, idx)
+        mean = np.mean(modells, 1)
+        bounds = self.summarize(modells, True)[1] if cost_fn.needs_bounds else None
+        sigsqd = np.ravel(self.sigs)[idx] if cost_fn.needs_draws else None
+        return cost_fn(mean, data, bounds=bounds, modells=modells, sigsqd=sigsqd)
 
-        # Check for unexpected keyword arguments:
+    def rmse(self, inputs=None, data=None, draw_idx=None, betas=None):
+        """Root mean squared error between the model mean and the data (see 'score')."""
+        return self.score('rmse', inputs=inputs, data=data, draw_idx=draw_idx, betas=betas)
+
+    def _get_sampler(self):
+        """Sampler instance: 'gibbs_update' if 'update' is set, otherwise 'self.sampler' (see 'samplers')."""
+        name = 'gibbs_update' if self.update else self.sampler
+        return get_sampler(name, self.sampler_options)
+
+    def _check_sampler_choice(self):
+        """Raise early if 'sampler' or 'sampler_options' cannot be used with the current settings."""
+        self._get_sampler()
+        if self.update and self.sampler not in ('gibbs', 'gibbs_update'):
+            raise ValueError("'update=True' uses the 'gibbs_update' sampler. Set sampler='gibbs_update', or leave "
+                             "'sampler' at its default.")
+
+    @staticmethod
+    def _n_terms(discmtx):
+        """Number of model terms (rows of 'discmtx'). A single term may be given as a scalar."""
+        return 1 if np.shape(discmtx) == () else np.shape(discmtx)[0]
+
+    def _design_matrix(self, inputs, Xin, discmtx, phind, xsm):
+        """
+        Design matrix for the terms in 'discmtx': columns of 'Xin' (from earlier terms) are kept and the columns for
+        any new terms are evaluated from the basis functions. Shared by every sampler.
+        """
+        minp, ninp = np.shape(inputs)
+        mmtx = self._n_terms(discmtx)
+
+        if np.size(Xin) == 0:
+            Xin = np.ones((minp, 1))
+            mxin, nxin = np.shape(Xin)
+        else:
+            mxin, nxin = np.shape(Xin)
+        if mmtx - nxin < 0:
+            X = Xin
+        else:
+            X = np.append(Xin, np.zeros((minp, mmtx - nxin)), axis=1)
+
+        for i in range(minp):  # for datapoint in training datapoints
+            for j in range(nxin, mmtx + 1):
+                null, nxin2 = np.shape(X)
+                if j == nxin2:
+                    X = np.append(X, np.zeros((minp, 1)), axis=1)
+
+                phi = 1
+                for k in range(ninp):  # for input var in input vars
+                    if np.shape(discmtx) == ():
+                        num = discmtx
+                    else:
+                        num = discmtx[j - 1][k]
+
+                    if num != 0:  # enter if loop if num is nonzero
+                        nid = int(num - 1)
+
+                        # Evaluate basis function:
+                        if self.kernel == self.kernels[0]:  # == 'Cubic Splines':
+                            coeffs = [self.phis[nid][order][phind[i, k]] for order in range(4)]  # coefficients for cubic
+                        elif self.kernel == self.kernels[1]:  # == 'Bernoulli Polynomials':
+                            coeffs = self.phis[nid]  # coefficients for bernoulli
+                        phi = phi * self.evaluate_basis(coeffs, xsm[i, k])  # multiplies phi(x0)*phi(x1)*etc.
+
+                X[i][j] = phi
+
+        return X
+
+    def _process_fit_kwargs(self, kwargs):
+        """
+        Check the keyword arguments given to 'fit' and apply them. Hyperparameters (names in 'self.hypers') are set as
+        attributes of the model; keywords for automatic cleaning are returned for 'clean'.
+
+        Returns:
+            default_for_fit (dict): the 'ConsoleOutput' and 'clean' settings for 'fit'.
+            kwargs_to_clean (dict): keyword arguments to pass on to 'clean'.
+        """
         default_for_fit = {'ConsoleOutput': True}
         default_for_fit['ConsoleOutput'] = _str_to_bool(kwargs.get('ConsoleOutput', self.ConsoleOutput))
         default_for_fit['clean'] = _str_to_bool(kwargs.get('clean', False))
@@ -1261,7 +1153,7 @@ class FoKL:
         kwargs_to_clean = {}
         for kwarg in kwargs.keys():
             if kwarg in self.hypers:  # for case of user sweeping through hyperparameters within 'fit' argument
-                if kwarg in ['gimmie', 'way3', 'aic']:
+                if kwarg in ['gimmie', 'way3', 'aic', 'downselect']:
                     setattr(self, kwarg, _str_to_bool(kwargs[kwarg]))
                 else:
                     setattr(self, kwarg, kwargs[kwarg])
@@ -1271,44 +1163,37 @@ class FoKL:
                 # else:
                 kwargs_to_clean.update({kwarg: kwargs[kwarg]})
         self.ConsoleOutput = default_for_fit['ConsoleOutput']
+        return default_for_fit, kwargs_to_clean
 
-        # Perform automatic cleaning of 'inputs' and 'data' (unless user specified not to), and handle exceptions:
-        error_clean_failed = False
-        if default_for_fit['clean'] is True:
-            try:
-                if inputs is None:  # assume clean already called and len(data) same as train data if data not None
-                    inputs, _ = self.trainset()
-                if data is None:  # assume clean already called and len(inputs) same as train inputs if inputs not None
-                    _, data = self.trainset()
-            except Exception as exception:
-                error_clean_failed = True
-            self.clean(inputs, data, kwargs_from_other=kwargs_to_clean, _setattr=True)
-        else:  # user input implies that they already called clean prior to calling fit
-            try:
-                if inputs is None:  # assume clean already called and len(data) same as train data if data not None
-                    inputs, _ = self.trainset()
-                if data is None:  # assume clean already called and len(inputs) same as train inputs if inputs not None
-                    _, data = self.trainset()
-            except Exception as exception:
-                warnings.warn("Keyword 'clean' was set to False but is required prior to or during 'fit'. Assuming "
-                              "'clean' is True.", category=UserWarning)
-                if inputs is None or data is None:
-                    error_clean_failed = True
-                else:
-                    default_for_fit['clean'] = True
-                    self.clean(inputs, data, kwargs_from_other=kwargs_to_clean, _setattr=True)
-        if error_clean_failed is True:
-            raise ValueError("'inputs' and/or 'data' were not provided so 'clean' could not be performed.")
+    def _sample_terms(self, inputs, data, Xin, discmtx, a, b, atau, btau, draws, phind, xsm, sigsqd, tausqd, dtd):
+        """
+        Build the design matrix for the terms in 'discmtx' (extending 'Xin') and draw the betas with the sampler
+        selected by 'self.sampler' (see the 'samplers' package). Returns betas, sigs, taus, betahat, X (trimmed) and ev.
+        """
+        X = self._design_matrix(inputs, Xin, discmtx, phind, xsm)
+        problem = SamplingProblem(X=X, data=data, n_terms=self._n_terms(discmtx), draws=draws, a=a, b=b,
+                                  atau=atau, btau=btau, sigsqd0=sigsqd, tausqd0=tausqd, dtd=dtd)
+        result = self._get_sampler().sample(problem)
+        return result.betas, result.sigs, result.taus, result.betahat, result.X, result.ev
 
-        # After cleaning and/or handling exceptions, define cleaned 'inputs' and 'data' as local variables:
-        try:
-            inputs, data = self.trainset()
-        except Exception as exception:
-            warnings.warn("If not calling 'clean' prior to 'fit' or within the argument of 'fit', then this is the "
-                          "likely source of any subsequent errors. To troubleshoot, simply include 'clean=True' within "
-                          "the argument of 'fit'.", category=UserWarning)
+    def _forward_selection(self, inputs, data, dtd, sigsqd0, tausqd0):
+        """
+        Forward variable selection. Terms are added one order at a time; for each candidate set of terms the betas are
+        drawn with the selected sampler and the candidate with the lowest evidence (BIC-style, smaller is better) is
+        kept. Weak terms are eliminated when that lowers the evidence. The search stops once 'tolerance' orders in a
+        row fail to improve the evidence.
 
-        # Define attributes as local variables:
+        Returns:
+            betas (draws x terms, burn-in included), mtx (interaction matrix of the best model), evs (evidence values).
+        """
+        # Prepare phind and xsm if using cubic splines, else match variable names required for the basis evaluation:
+        if self.kernel == self.kernels[0]:  # == 'Cubic Splines':
+            _, phind, xsm = self._inputs_to_phind(inputs)
+        elif self.kernel == self.kernels[1]:  # == 'Bernoulli Polynomials':
+            phind = None
+            xsm = inputs
+
+        # Hyperparameters, as local variables for the search:
         phis = self.phis
         relats_in = self.relats_in
         a = self.a
@@ -1323,249 +1208,14 @@ class FoKL:
         threshstda = self.threshstda
         threshstdb = self.threshstdb
         aic = self.aic
-        self.inputs = inputs  # update class attribute to be the cleaned 'inputs' (if not already done)
-        self.data = data
-
-
-
-        # Update 'b' and/or 'btau' if set to default:
-        if btau is None or b is None:  # then use 'data' to define (in combination with 'a' and/or 'atau')
-            # Calculate variance and mean, both as 64-bit, but for large datasets (i.e., less than 64-bit) be careful
-            # to avoid converting the entire 'data' to 64-bit:
-            if data.dtype != np.float64:  # and sigmasq == math.inf  # then recalculate but as 64-bit
-                sigmasq = 0
-                n = data.shape[0]
-                data_mean = 0
-                for i in range(n):  # element-wise to avoid memory errors when entire 'data' is 64-bit
-                    data_mean += np.array(data[i], dtype=np.float64)
-                data_mean = data_mean / n
-                for i in range(n):  # element-wise to avoid memory errors when entire 'data' is 64-bit
-                    sigmasq += (np.array(data[i], dtype=np.float64) - data_mean) ** 2
-                sigmasq = sigmasq / (n - 1)
-            else:  # same as above but simplified syntax avoiding for loops since 'data.dtype=np.float64'
-                sigmasq = np.var(data)
-                data_mean = np.mean(data)
-            if sigmasq == math.inf:
-                warnings.warn("The dataset is too large such that 'sigmasq=inf' even as 64-bit. Consider training on a "
-                              "smaller percentage of the dataset.", category=UserWarning)
-
-            if b is None:
-                b = sigmasq * (a + 1)
-                self.b = b
-            if btau is None:
-                scale = np.abs(data_mean)
-                btau = (scale / sigmasq) * (atau + 1)
-                self.btau = btau
+        # Term removal needs both the user's 'downselect' and a sampler that supports it:
+        downselect = bool(self.downselect) and self._get_sampler().supports_downselect
 
         def perms(x):
             """Python equivalent of MATLAB perms."""
             # from https://stackoverflow.com/questions/38130008/python-equivalent-for-matlabs-perms
             a = np.vstack(list(itertools.permutations(x)))[::-1]
             return a
-
-        # Prepare phind and xsm if using cubic splines, else match variable names required for gibbs argument
-        if self.kernel == self.kernels[0]:  # == 'Cubic Splines':
-            _, phind, xsm = self._inputs_to_phind(inputs)  # ..., phis=self.phis, kernel=self.kernel) already true
-        elif self.kernel == self.kernels[1]:  # == 'Bernoulli Polynomials':
-            phind = None
-            xsm = inputs
-
-        # [BEGIN] initialization of constants (for use in gibbs to avoid repeat large calculations):
-
-        if self.update == True:
-            self.betas, self.mtx, self.evs = self.fitupdate(inputs, data)
-            return self.betas, self.mtx, self.evs
-
-        # initialize tausqd at the mode of its prior: the inverse of the mode of sigma squared, such that the
-        # initial variance for the betas is 1
-        sigsqd0 = b / (1 + a)
-        tausqd0 = btau / (1 + atau)
-
-        dtd = np.transpose(data).dot(data)
-
-        # Check for large datasets, where 'dtd=inf' is common and causes bug 'betas=nan', by only converting one
-        # point to 64-bit at a time since there is likely not enough memory to convert all of 'data' to 64-bit:
-        if dtd[0][0] == math.inf and data.dtype != np.float64:
-
-            # # If converting all of 'data' to 64-bit:
-            # data64 = np.array(data, dtype=np.float64)  # assuming large dataset means using less than 64-bit
-            # dtd = np.dot(data64.T, data64)  # same equation, but now 64-bit
-
-            # Converting one point at a time to limit memory use:
-            dtd = 0
-            for i in range(data.shape[0]):
-                data_i = np.array(data[i], dtype=np.float64)
-                dtd += data_i ** 2  # manually calculated inner dot product
-            dtd = np.array([dtd])  # to align with dimensions of 'np.transpose(data).dot(data)' such that dtd[0][0]
-        if dtd[0][0] == math.inf:
-            warnings.warn("The dataset is too large such that the inner product of the output 'data' vector is "
-                          "Inf. This will likely cause values in 'betas' to be Nan.", category=UserWarning)
-
-        # [END] initialization of constants
-
-        def gibbs(inputs, data, phis, Xin, discmtx, a, b, atau, btau, draws, phind, xsm, sigsqd, tausqd, dtd):
-            """
-            'inputs' is the set of normalized inputs -- both parameters and model
-            inputs -- with columns corresponding to inputs and rows the different
-            experimental designs. (numpy array)
-
-            'data' are the experimental results: column vector, with entries
-            corresponding to rows of 'inputs'
-
-            'phis' are a data structure with the coefficients for the basis
-            functions
-
-            'discmtx' is the interaction matrix for the bss-anova function -- rows
-            are terms in the function and columns are inputs (cols should line up
-            with cols in 'inputs'
-
-            'a' and 'b' are the parameters of the ig distribution for the
-            observation error variance of the data
-
-            'atau' and 'btau' are the parameters of the ig distribution for the 'tau
-            squared' parameter: the variance of the beta priors
-
-            'draws' is the total number of draws
-
-            Additional Constants (to avoid repeat calculations found in later development):
-                - phind
-                - xsm
-                - sigsqd
-                - tausqd
-                - dtd
-            """
-            # building the matrix by calculating the corresponding basis function outputs for each set of inputs
-            minp, ninp = np.shape(inputs)
-            phi_vec = []
-            if np.shape(discmtx) == ():  # part of fix for single input model
-                mmtx = 1
-            else:
-                mmtx, null = np.shape(discmtx)
-
-            if np.size(Xin) == 0:
-                Xin = np.ones((minp, 1))
-                mxin, nxin = np.shape(Xin)
-            else:
-                # X = Xin
-                mxin, nxin = np.shape(Xin)
-            if mmtx - nxin < 0:
-                X = Xin
-            else:
-                X = np.append(Xin, np.zeros((minp, mmtx - nxin)), axis=1)
-
-            for i in range(minp):  # for datapoint in training datapoints
-
-                # ------------------------------
-                # [IN DEVELOPMENT] PRINT PERCENT COMPLETION TO CONSOLE (reported to cause significant delay):
-                #
-                # if self.ConsoleOutput and data.dtype != np.float64:  # if large dataset, show progress for sanity check
-                #     percent = i / (minp - 1)
-                #     sys.stdout.write(f"Gibbs: {round(100 * percent, 2):.2f}%")  # show percent of data looped through
-                #     sys.stdout.write('\r')  # set cursor at beginning of console output line (such that next iteration
-                #         # of Gibbs progress (or [ind, ev] if at end) overwrites current Gibbs progress)
-                #     sys.stdout.flush()
-                #
-                # [END]
-                # ----------------------------
-                
-                for j in range(nxin, mmtx + 1):
-                    null, nxin2 = np.shape(X)
-                    if j == nxin2:
-                        X = np.append(X, np.zeros((minp, 1)), axis=1)
-
-                    phi = 1
-
-                    for k in range(ninp):  # for input var in input vars
-
-                        if np.shape(discmtx) == ():
-                            num = discmtx
-                        else:
-                            num = discmtx[j - 1][k]
-
-                        if num != 0:  # enter if loop if num is nonzero
-                            nid = int(num - 1)
-
-                            # Evaluate basis function:
-                            if self.kernel == self.kernels[0]:  # == 'Cubic Splines':
-                                coeffs = [phis[nid][order][phind[i, k]] for order in range(4)]  # coefficients for cubic
-                            elif self.kernel == self.kernels[1]:  # == 'Bernoulli Polynomials':
-                                coeffs = phis[nid]  # coefficients for bernoulli
-                            phi = phi * self.evaluate_basis(coeffs, xsm[i, k])  # multiplies phi(x0)*phi(x1)*etc.
-
-                    X[i][j] = phi
-
-            # # initialize tausqd at the mode of its prior: the inverse of the mode of sigma squared, such that the
-            # # initial variance for the betas is 1
-            # sigsqd = b / (1 + a)
-            # tausqd = btau / (1 + atau)
-
-            XtX = np.transpose(X).dot(X)
-
-            Xty = np.transpose(X).dot(data)
-
-            # See the link:
-            #     - "https://stackoverflow.com/questions/8765310/scipy-linalg-eig-return-complex-eigenvalues-for-
-            #        covariance-matrix"
-            Lamb, Q = eigh(XtX)  # using scipy eigh function to avoid imaginary values due to numerical errors
-            # Lamb, Q = LA.eig(XtX)
-
-            Lamb_inv = np.diag(1 / Lamb)
-
-            betahat = Q.dot(Lamb_inv).dot(np.transpose(Q)).dot(Xty)
-            squerr = LA.norm(data - X.dot(betahat)) ** 2
-
-            n = len(data)
-            astar = a + 1 + n / 2 + (mmtx + 1) / 2
-
-            atau_star = atau + mmtx / 2
-
-            # Gibbs iterations
-
-            betas = np.zeros((draws, mmtx + 1))
-            sigs = np.zeros((draws, 1))
-            taus = np.zeros((draws, 1))
-            lik = np.zeros((draws, 1))
-
-            for k in range(draws):
-
-                Lamb_tausqd = np.diag(Lamb) + (1 / tausqd) * np.identity(mmtx + 1)
-                Lamb_tausqd_inv = np.diag(1 / np.diag(Lamb_tausqd))
-
-                mun = Q.dot(Lamb_tausqd_inv).dot(np.transpose(Q)).dot(Xty)
-                S = Q.dot(np.diag(np.diag(Lamb_tausqd_inv) ** (1 / 2)))
-
-                vec = np.random.normal(loc=0, scale=1, size=(mmtx + 1, 1))  # drawing from normal distribution
-                betas[k][:] = np.transpose(mun + sigsqd ** (1 / 2) * (S).dot(vec))
-
-                vecc = mun - np.reshape(betas[k][:], (len(betas[k][:]), 1))
-
-                bstar = b + 0.5 * (betas[k][:].dot(XtX.dot(np.transpose([betas[k][:]]))) - 2 * betas[k][:].dot(Xty) +
-                                   dtd + betas[k][:].dot(np.transpose([betas[k][:]])) / tausqd)
-                # bstar = b + comp1.dot(comp2) + 0.5 * dtd - comp3;
-
-                # Returning a 'not a number' constant if bstar is negative, which would
-                # cause np.random.gamma to return a ValueError
-                if bstar < 0:
-                    sigsqd = math.nan
-                else:
-                    sigsqd = 1 / np.random.gamma(astar, 1 / bstar)
-
-                sigs[k] = sigsqd
-
-                btau_star = (1/(2*sigsqd)) * (betas[k][:].dot(np.reshape(betas[k][:], (len(betas[k][:]), 1)))) + btau
-
-                tausqd = 1 / np.random.gamma(atau_star, 1 / btau_star)
-                taus[k] = tausqd
-
-            # Calculate the evidence
-            siglik = np.var(data - np.matmul(X, betahat))
-
-            lik = -(n / 2) * np.log(siglik) - (n - 1) / 2
-            ev = (mmtx + 1) * np.log(n) - 2 * np.max(lik)
-
-            X = X[:, 0:mmtx + 1]
-
-            return betas, sigs, taus, betahat, X, ev
 
         # 'n' is the number of datapoints whereas 'm' is the number of inputs
         n, m = np.shape(inputs)
@@ -1657,7 +1307,7 @@ class FoKL:
                     damtx = np.append(damtx, vecs, axis=0)
                 [dam, null] = np.shape(damtx)
 
-                [beters, null, null, null, xers, ev] = gibbs(inputs, data, phis, X, damtx, a, b, atau, btau, draws,
+                [beters, sigers, null, null, xers, ev] = self._sample_terms(inputs, data, X, damtx, a, b, atau, btau, draws,
                                                              phind, xsm, sigsqd0, tausqd0, dtd)
 
                 if aic:
@@ -1676,7 +1326,7 @@ class FoKL:
                 killset = []
                 evmin = ev
 
-                for i in range(0, vm):
+                for i in range(0, vm if downselect else 0):  # no candidates when removal is off
                     if betavs[i, 1] > threshstdb or betavs[i, 1] > threshstda and betavs[i, 0] < threshav * \
                             np.mean(np.abs(np.mean(beters[int(np.ceil(draws/2)):draws, 0]))):  # index to 'beters'
 
@@ -1688,7 +1338,7 @@ class FoKL:
                             damtx_test = np.delete(damtx_test, int(np.array(killtest[k])-1), 0)
                         damtest, null = np.shape(damtx_test)
 
-                        [betertest, null, null, null, Xtest, evtest] = gibbs(inputs, data, phis, X, damtx_test, a, b,
+                        [betertest, sigtest, null, null, Xtest, evtest] = self._sample_terms(inputs, data, X, damtx_test, a, b,
                                                                              atau, btau, draws, phind, xsm, sigsqd0,
                                                                              tausqd0, dtd)
                         if aic:
@@ -1698,6 +1348,7 @@ class FoKL:
                             evmin = evtest
                             xers = Xtest
                             beters = betertest
+                            sigers = sigtest
                 for k in range(0, np.size(killset)):
                     damtx = np.delete(damtx, int(np.array(killset[k]) - 1), 0)
 
@@ -1712,6 +1363,7 @@ class FoKL:
                     if ev < np.min(evs):
 
                         betas = beters
+                        sigs = sigers
                         mtx = damtx
                         greater = 1
                         evs = np.append(evs, ev)
@@ -1727,6 +1379,7 @@ class FoKL:
                 else:
                     greater = greater + 1
                     betas = beters
+                    sigs = sigers
                     mtx = damtx
                     evs = np.append(evs, ev)
                 if m == 1:
@@ -1760,14 +1413,129 @@ class FoKL:
         # Implementation of 'gimme' feature
         if gimmie:
             betas = beters
+            sigs = sigers
             mtx = damtx
 
-        self.betas = betas[-self.draws::, :]  # discard 'burnin' draws by only keeping last 'draws' draws
+        return betas, sigs, mtx, evs  # full draws, burn-in included
+
+    def fit(self, inputs=None, data=None, **kwargs):
+        """
+        For fitting model to known inputs and data (i.e., training of model).
+
+        Inputs:
+            inputs == NxM matrix of independent (or non-linearly dependent) 'x' variables for fitting f(x1, ..., xM)
+            data   == Nx1 vector of dependent variable to create model for predicting the value of f(x1, ..., xM)
+
+        Keyword Inputs (for fit):
+            clean         == boolean to perform automatic cleaning and formatting               == False (default)
+            ConsoleOutput == boolean to print [ind, ev] to console during FoKL model generation == True (default)
+
+        See 'clean' for additional keyword inputs, which may be entered here.
+
+        Return Outputs:
+            'betas' are a draw (after burn-in) from the posterior distribution of coefficients: matrix, with rows
+            corresponding to draws and columns corresponding to terms in the GP.
+
+            'mtx' is the basis function interaction matrix from the
+            best model: matrix, with rows corresponding to terms in the GP (and thus to the
+            columns of 'betas' and columns corresponding to inputs. a given entry in the
+            matrix gives the order of the basis function appearing in a given term in the GP.
+            all basis functions indicated on a given row are multiplied together.
+            a zero indicates no basis function from a given input is present in a given term
+
+            'ev' is a vector of BIC values from all of the models
+            evaluated
+
+        Added Attributes:
+            - Various ... please see description of 'clean()'
+        """
+
+        # Check and apply keyword arguments (see '_process_fit_kwargs'):
+        default_for_fit, kwargs_to_clean = self._process_fit_kwargs(kwargs)
+
+        # Perform automatic cleaning of 'inputs' and 'data' (unless user specified not to), and handle exceptions:
+        error_clean_failed = False
+        if default_for_fit['clean'] is True:
+            try:
+                if inputs is None:  # assume clean already called and len(data) same as train data if data not None
+                    inputs, _ = self.trainset()
+                if data is None:  # assume clean already called and len(inputs) same as train inputs if inputs not None
+                    _, data = self.trainset()
+            except Exception as exception:
+                error_clean_failed = True
+            self.clean(inputs, data, kwargs_from_other=kwargs_to_clean, _setattr=True)
+        else:  # user input implies that they already called clean prior to calling fit
+            try:
+                if inputs is None:  # assume clean already called and len(data) same as train data if data not None
+                    inputs, _ = self.trainset()
+                if data is None:  # assume clean already called and len(inputs) same as train inputs if inputs not None
+                    _, data = self.trainset()
+            except Exception as exception:
+                warnings.warn("Keyword 'clean' was set to False but is required prior to or during 'fit'. Assuming "
+                              "'clean' is True.", category=UserWarning)
+                if inputs is None or data is None:
+                    error_clean_failed = True
+                else:
+                    default_for_fit['clean'] = True
+                    self.clean(inputs, data, kwargs_from_other=kwargs_to_clean, _setattr=True)
+        if error_clean_failed is True:
+            raise ValueError("'inputs' and/or 'data' were not provided so 'clean' could not be performed.")
+
+        # After cleaning and/or handling exceptions, define cleaned 'inputs' and 'data' as local variables:
+        try:
+            inputs, data = self.trainset()
+        except Exception as exception:
+            warnings.warn("If not calling 'clean' prior to 'fit' or within the argument of 'fit', then this is the "
+                          "likely source of any subsequent errors. To troubleshoot, simply include 'clean=True' within "
+                          "the argument of 'fit'.", category=UserWarning)
+
+        a = self.a
+        b = self.b
+        atau = self.atau
+        btau = self.btau
+        self.inputs = inputs  # update class attribute to be the cleaned 'inputs' (if not already done)
+        self.data = data
+
+        # Update 'b' and/or 'btau' if set to default:
+        if btau is None or b is None:  # then use 'data' to define (in combination with 'a' and/or 'atau')
+            # Calculate variance and mean, both as 64-bit, but for large datasets (i.e., less than 64-bit) be careful
+            # to avoid converting the entire 'data' to 64-bit:
+            if data.dtype != np.float64:  # and sigmasq == math.inf  # then recalculate but as 64-bit
+                sigmasq = 0
+                n = data.shape[0]
+                data_mean = 0
+                for i in range(n):  # element-wise to avoid memory errors when entire 'data' is 64-bit
+                    data_mean += np.array(data[i], dtype=np.float64)
+                data_mean = data_mean / n
+                for i in range(n):  # element-wise to avoid memory errors when entire 'data' is 64-bit
+                    sigmasq += (np.array(data[i], dtype=np.float64) - data_mean) ** 2
+                sigmasq = sigmasq / (n - 1)
+            else:  # same as above but simplified syntax avoiding for loops since 'data.dtype=np.float64'
+                sigmasq = np.var(data)
+                data_mean = np.mean(data)
+            if sigmasq == math.inf:
+                warnings.warn("The dataset is too large such that 'sigmasq=inf' even as 64-bit. Consider training on a "
+                              "smaller percentage of the dataset.", category=UserWarning)
+
+            if b is None:
+                b = sigmasq * (a + 1)
+                self.b = b
+            if btau is None:
+                scale = np.abs(data_mean)
+                btau = (scale / sigmasq) * (atau + 1)
+                self.btau = btau
+
+        # Sampler-specific starting values and term search (see 'fit_terms' in the 'samplers' package):
+        self._check_sampler_choice()
+        sampler = self._get_sampler()
+        betas, sigs, mtx, evs = sampler.fit_terms(self, inputs, data)
+        self._burnin_rows = self.burnin if sampler.stores_burnin else 0  # rows of 'betas' to drop by default
+        self.betas = betas
+        self.sigs = sigs  # sigsqd of each draw, same rows as 'betas' (used by cost functions)
         self.avg_betas = np.mean(self.betas, axis=0)
         self.mtx = mtx
         self.evs = evs
-
-        return betas[-self.draws::, :], mtx, evs  # discard 'burnin'
+        return self.betas, self.mtx, self.evs
 
     def clear(self, keep=None, clear=None, all=False):
         """
@@ -1859,747 +1627,6 @@ class FoKL:
         time.sleep(1)  # so that next saved model is guaranteed a different filename
 
         return filepath
-
-    # =================================
-    # [START] Beginning of UPDATE Code:
-
-    def fitupdate(self, inputs, data):
-            """
-            this version uses the 'Xin' mode of the gibbs sampler
-
-            builds a single-output bss-anova emulator for a stationary dataset in an
-            automated fashion
-
-            function inputs:
-            'sigsqd0' is the initial guess for the obs error variance
-
-            'inputs' is the set of inputs normalized on [0,1]: matrix or numpy array
-            with columns corresponding to inputs and rows the different experimental designs
-
-            'data' are the output dataset used to build the function: column vector,
-            with entries corresponding to rows of 'inputs'
-
-            'relats' is a boolean matrix indicating which terms should be excluded
-            from the model building; for instance if a certain main effect should be
-            excluded relats will include a row with a 1 in the column for that input
-            and zeros elsewhere; if a certain two way interaction should be excluded
-            there should be a row with ones in those columns and zeros elsewhere
-            to exclude no terms 'relats = np.array([[0]])'. An example of excluding
-            the first input main effect and its interaction with the third input for
-            a case with three total inputs is:'relats = np.array([[1,0,0],[1,0,1]])'
-
-            'phis' are a data structure with the spline coefficients for the basis
-            functions, built with 'spline_coefficient.txt' and 'splineconvert' or
-            'spline_coefficient_500.txt' and 'splineconvert500' (the former provides
-            25 basis functions: enough for most things -- while the latter provides
-            500: definitely enough for anything)
-
-            'a' and 'b' are the shape and scale parameters of the ig distribution for
-            the observation error variance of the data. the observation error model is
-            white noise choose the mode of the ig distribution to match the noise in
-            the output dataset and the mean to broaden it some
-
-            'atau' and 'btau' are the parameters of the ig distribution for the 'tau
-            squared' parameter: the variance of the beta priors is iid normal mean
-            zero with variance equal to sigma squared times tau squared. tau squared
-            must be scaled in the prior such that the product of tau squared and sigma
-            squared scales with the output dataset
-
-            'tolerance' controls how hard the function builder tries to find a better
-            model once adding terms starts to show diminishing returns. a good
-            default is 3 -- large datasets could benefit from higher values
-
-            'draws' is the total number of draws from the posterior for each tested
-            model
-
-            'draws' is the total number of draws from the posterior for each tested
-
-            'gimmie' is a boolean causing the routine to return the most complex
-            model tried instead of the model with the optimum bic
-
-            'aic' is a boolean specifying the use of the aikaike information
-            criterion
-
-            function outputs:
-
-            'betas' are a draw from the posterior distribution of coefficients: matrix,
-            with rows corresponding to draws and columns corresponding to terms in the
-            GP
-
-            'mtx' is the basis function interaction matrix from the best model:
-            matrix, with rows corresponding to terms in the GP (and thus to the
-            columns of 'betas' and columns corresponding to inputs). A given entry in
-            the matrix gives the order of the basis function appearing in a given term
-            in the GP.
-            All basis functions indicated on a given row are multiplied together.
-            a zero indicates no basis function from a given input is present in a
-            given term.
-
-            'ev' is a vector of BIC values from all the models evaluated
-            """
-            phis = self.phis
-            relats_in = self.relats_in
-            a = self.a
-            b = self.b
-            atau = self.atau
-            btau = self.btau
-            tolerance = self.tolerance
-            draws = self.burnin + self.draws  # after fitting, the 'burnin' draws will be discarded from 'betas'
-            gimmie = self.gimmie
-            way3 = self.way3
-            aic = self.aic
-            burn = self.burn # burn draws are disregarded prior to update fitting
-            sigsqd0 = self.sigsqd0
-
-
-            def modelBuilder():
-                if self.built:
-                    model = True
-                    mu_old = np.asmatrix(np.mean(self.betas[self.burn:-1], axis=0))
-                    sigma_old = np.cov(self.betas[self.burn:-1].transpose())
-                else:
-                    model = False
-                    mu_old = []
-                    sigma_old = []
-                return model, mu_old, sigma_old
-
-
-            def perms(x):
-                """Python equivalent of MATLAB perms."""
-                # from https://stackoverflow.com/questions/38130008/python-equivalent-for-matlabs-perms
-                a = np.vstack(list(itertools.permutations(x)))[::-1]
-
-                return a
-
-            def gibbs_Xin_update(sigsqd0, inputs, data, phis, Xin, discmtx, a, b, atau, btau, phind, xsm, \
-                                 mu_old, Sigma_old, draws):
-                """
-                This version of the sampler increases efficiency by accepting an set of
-                inputs 'Xin' (matrix of data evaluated at basis function combinations)
-                derived from earlier iterations.
-
-                'sigsqd0' is the initial guess for the obs error variance
-
-                'inputs' is the set of normalized inputs -- both parameters and model
-                inputs -- with columns corresponding to inputs and rows the different
-                experimental designs
-
-                'data' are the experimental results: column vector, with entries
-                corresponding to rows of 'inputs'
-
-                'phis' are a data structure with the spline coefficients for the basis
-                functions, built with 'BasisSpline.txt' and 'splineloader' or
-                'splineconvert'
-
-                'discmtx' is the interaction matrix for the bss-anova function -- rows
-                are terms in the function and columns are inputs (cols should line up
-                with cols in 'inputs'
-
-                'a' and 'b' are the parameters of the ig distribution for the
-                observation error variance of the data
-
-                'atau' and 'btau' are the parameters of the ig distribution for the 'tau
-                squared' parameter: the variance of the beta priors
-
-                'mu_old' and 'Sigma_old' are the means and covariance matrix respectively
-                of the priors of the previous model being updated.
-
-                'draws' is the total number of draws
-                """
-
-                # building the matrix by calculating the corresponding basis function outputs for each set of inputs
-                minp, ninp = np.shape(inputs)
-                phi_vec = []
-                if np.shape(discmtx) == ():  # part of fix for single input model
-                    mmtx = 1
-                else:
-                    mmtx, null = np.shape(discmtx)
-
-                if np.size(Xin) == 0:
-                    Xin = np.ones((minp, 1))
-                    mxin, nxin = np.shape(Xin)
-                else:
-                    # X = Xin
-                    mxin, nxin = np.shape(Xin)
-                if mmtx - nxin < 0:
-                    X = Xin
-                else:
-                    X = np.append(Xin, np.zeros((minp, mmtx - nxin)), axis=1)
-
-                for i in range(minp):  # for datapoint in training datapoints
-
-                    # ------------------------------
-                    # [IN DEVELOPMENT] PRINT PERCENT COMPLETION TO CONSOLE (reported to cause significant delay):
-                    #
-                    # if self.ConsoleOutput and data.dtype != np.float64:  # if large dataset, show progress for sanity check
-                    #     percent = i / (minp - 1)
-                    #     sys.stdout.write(f"Gibbs: {round(100 * percent, 2):.2f}%")  # show percent of data looped through
-                    #     sys.stdout.write('\r')  # set cursor at beginning of console output line (such that next iteration
-                    #         # of Gibbs progress (or [ind, ev] if at end) overwrites current Gibbs progress)
-                    #     sys.stdout.flush()
-                    #
-                    # [END]
-                    # ----------------------------
-
-                    for j in range(nxin, mmtx + 1):
-                        null, nxin2 = np.shape(X)
-                        if j == nxin2:
-                            X = np.append(X, np.zeros((minp, 1)), axis=1)
-
-                        phi = 1
-
-                        for k in range(ninp):  # for input var in input vars
-
-                            if np.shape(discmtx) == ():
-                                num = discmtx
-                            else:
-                                num = discmtx[j - 1][k]
-
-                            if num != 0:  # enter if loop if num is nonzero
-                                nid = int(num - 1)
-
-                                # Evaluate basis function:
-                                if self.kernel == self.kernels[0]:  # == 'Cubic Splines':
-                                    coeffs = [phis[nid][order][phind[i, k]] for order in range(4)]  # coefficients for cubic
-                                elif self.kernel == self.kernels[1]:  # == 'Bernoulli Polynomials':
-                                    coeffs = phis[nid]  # coefficients for bernoulli
-                                phi = phi * self.evaluate_basis(coeffs, xsm[i, k])  # multiplies phi(x0)*phi(x1)*etc.
-
-                        X[i][j] = phi
-
-                # Once X is evaluated at the new data points, three different conditions are evaluated to
-                # determine the appropriate methodology to pursue.  They are:
-                # 1) No given mean or covariance strong prior (first time model)
-                # 2) Re-evaluate model with strong prior, but same number of terms
-                # 3) Create new terms for model given a strong prior
-
-                # Case 1) New Model
-                if np.size(mu_old) == 0:
-                    # initialize tausqd at the mode of its prior: the inverse of the mode of
-                    # sigma squared, such that the initial variance for the betas is 1
-                    # Start both at the mode of the prior
-
-
-                    tausqd = 1 / sigsqd0
-
-                    XtX = np.transpose(X).dot(X)
-
-                    Xty = np.transpose(X).dot(data)
-
-                    # See the link https://stackoverflow.com/questions/8765310/scipy-linalg-eig-return-complex-eigenvalues-for-covariance-matrix
-                    Lamb, Q = eigh(
-                        XtX)  # using scipy eigh function to avoid generation of imaginary values due to numerical errors
-                    # Lamb, Q = LA.eig(XtX)
-
-                    Lamb_inv = np.diag(1 / Lamb)
-
-                    betahat = Q.dot(Lamb_inv).dot(np.transpose(Q)).dot(Xty)
-                    # This is sum squared error, not just squared error or L2 Norm
-                    squerr = LA.norm(data - X.dot(betahat)) ** 2
-
-                    astar = a + 1 + len(data) / 2 + (mmtx + 1) / 2
-                    atau_star = atau + mmtx / 2
-
-                    dtd = np.transpose(data).dot(data)
-
-                    # Gibbs iterations
-
-                    betas = np.zeros((draws, mmtx + 1))
-                    sigs = np.zeros((draws, 1))
-                    taus = np.zeros((draws, 1))
-                    sigsqd = sigsqd0
-
-                    lik = np.zeros((draws, 1))
-                    n = len(data)
-
-                    for k in range(draws):
-                        # Step 1: Hold sigma squared and tau squared constant
-                        # This is to get the inverse of the new covariance
-                        Lamb_tausqd = np.diag(Lamb) + (1 / tausqd) * np.identity(mmtx + 1)
-                        Lamb_tausqd_inv = np.diag(1 / np.diag(Lamb_tausqd))
-
-                        # What does mun (mu new)
-                        mun = Q.dot(Lamb_tausqd_inv).dot(np.transpose(Q)).dot(Xty)
-                        S = Q.dot(np.diag(np.diag(Lamb_tausqd_inv) ** (1 / 2)))
-
-                        vec = np.random.normal(loc=0, scale=1, size=(mmtx + 1, 1))  # drawing from normal distribution
-                        betas[k][:] = np.transpose(mun + sigsqd ** (1 / 2) * (S).dot(vec))
-
-                        # Components for the likelihood
-                        comp1 = -(n / 2) * np.log(sigsqd)
-                        comp2 = np.transpose(betahat) - betas[k][:]
-                        comp3 = betahat - np.reshape(betas[k][:], (len(betas[k][:]), 1))
-                        # forcing array into a column for comp3, np.transpose not effective
-                        lik[k] = comp1 - (squerr + comp2.dot(XtX).dot(comp3)) / (2 * sigsqd)
-
-                        # vecc is difference between mu new and betas calculated
-                        vecc = mun - np.reshape(betas[k][:], (len(betas[k][:]), 1))
-
-                        # Step 2: Hold Beta and tau squared constant, calculate sigma squared
-                        comp1 = 0.5 * np.transpose(vecc)
-                        comp2 = (XtX + (1 / tausqd) * np.identity(mmtx + 1)).dot(vecc)
-                        comp3 = 0.5 * np.transpose(mun).dot(Xty)
-
-                        bstar = b + comp1.dot(comp2) + 0.5 * dtd - comp3;
-
-                        # Returning a 'not a number' constant if bstar is negative, which would
-                        # cause np.random.gamma to return a ValueError
-                        if bstar < 0:
-                            sigsqd = math.nan
-                        else:
-                            sigsqd = 1 / np.random.gamma(astar, 1 / bstar)
-
-                        sigs[k] = sigsqd
-
-                        # Step 3: Hold Beta and sigma squared constant, calculate tau squared
-                        btau_star = (1 / (2 * sigsqd)) * (
-                            betas[k][:].dot(np.reshape(betas[k][:], (len(betas[k][:]), 1)))) + btau
-
-                        tausqd = 1 / np.random.gamma(atau_star, 1 / btau_star)
-                        taus[k] = tausqd
-
-                    # Calculate the evidence (BIC)
-                    ev = (mmtx + 1) * np.log(n) - 2 * np.max(lik)
-
-                    X = X[:, 0:mmtx]
-
-                    return betas, sigs, taus, X, ev
-
-                # Case 2) Given Strong Prior (Old Model), no new terms
-                elif np.shape(mu_old)[1] == mmtx + 1:
-                    print('same')
-                    # seperate into a section with X_old and X_new based on the existing
-                    # parameters noted in Xin
-
-                    null, num_old_terms = np.shape(mu_old)
-
-                    length_old = num_old_terms
-
-                    X_old = X
-
-                    # initialize tausqd at the mode of its prior: the inverse of the mode of
-                    # sigma squared, such that the initial variance for the betas is 1
-                    # Start both at the mode of the prior
-                    tausqd = 1 / sigsqd0
-
-                    # Precompute Terms related to 'old' values
-                    XotXo = np.asmatrix(np.transpose(X_old).dot(X_old))
-
-                    Xoty = np.transpose(X_old).dot(data)
-
-                    Sigma_old_inverse = np.linalg.inv(Sigma_old)
-
-                    # Precompute terms for sigma squared and tau squared
-                    astar = a + len(data) / 2 + (mmtx + 1) / 2
-                    atau_star = atau + (mmtx + 1) / 2
-
-                    yty = np.transpose(data).dot(data)
-                    ytXo = np.transpose(data).dot(X_old)
-
-                    # Gibbs iterations
-
-                    betas_old = np.asmatrix(np.zeros((draws, num_old_terms)))
-                    sigs = np.zeros((draws, 1))
-                    taus = np.zeros((draws, 1))
-                    sigsqd = sigsqd0
-
-                    lik = np.zeros((draws, 1))
-                    n = len(data)
-
-                    mu_old = mu_old.transpose()
-
-                    for k in range(draws):
-                        # Step 1: Hold betas_new, sigma squared, and tau squared constant. Get betas_old
-                        Sigma_old_inverse_post = XotXo + (1 / tausqd) * Sigma_old_inverse
-                        Sigma_old_post = np.linalg.inv(Sigma_old_inverse_post)
-
-                        # See the link https://stackoverflow.com/questions/8765310/scipy-linalg-eig-return-complex-eigenvalues-for-covariance-matrix
-                        Lamb_old, Q_old = eigh(XotXo + (
-                                    1 / tausqd) * Sigma_old_inverse)  # using scipy eigh function to avoid generation of imaginary values due to numerical errors
-                        # Lamb_tausqd_inv_old = np.diag(np.linalg.inv((np.diag(Lamb_old))))
-                        Lamb_tausqd_inv_old = 1/Lamb_old
-
-                        # Mean of distribution
-                        mu_old_first_part = (Xoty + (1 / tausqd * Sigma_old_inverse).dot(mu_old))
-                        mu_old_post = Sigma_old_post.dot(mu_old_first_part)
-                        # print('Sigma_old_inverse.dot(mu_old)', Sigma_old_inverse.dot(mu_old))
-                        S_old = Q_old.dot((np.diag(Lamb_tausqd_inv_old) ** (1 / 2)))
-
-                        # Random draw for sampling
-                        vec_old = np.random.normal(loc=0, scale=1, size=(length_old, 1))  # drawing from normal distribution
-                        betas_old[k][:] = np.transpose(mu_old_post + sigsqd ** (1 / 2) * (S_old).dot(vec_old))
-
-                        # Step 2: Hold betas_old, betas_new, and tau squared constant, calculate sigma squared
-                        comp1 = 0.5 * (yty - ytXo.dot(betas_old[k][:].transpose()))
-                        comp2 = 0.5 * (-(betas_old[k][:]).dot(Xoty) + (betas_old[k][:]).dot(XotXo).dot(
-                            betas_old[k][:].transpose()))
-                        comp3 = 0.5 * (1 / tausqd) * (
-                                    (betas_old[k][:]).dot(Sigma_old_inverse).dot(betas_old[k][:].transpose()) - (
-                            betas_old[k][:]).dot(Sigma_old_inverse).dot(mu_old))
-                        comp4 = 0.5 * (1 / tausqd) * (-np.transpose(mu_old).dot(Sigma_old_inverse).dot(
-                            betas_old[k][:].transpose()) + np.transpose(mu_old).dot(Sigma_old_inverse).dot(mu_old))
-
-                        bstar = comp1 + comp2 + comp3 + comp4 + b
-                        # Returning a 'not a number' constant if bstar is negative, which would
-                        # cause np.random.gamma to return a ValueError
-                        if bstar < 0:
-                            sigsqd = math.nan
-                        else:
-                            sigsqd = 1 / np.random.gamma(astar, 1 / bstar)
-
-                        sigs[k] = sigsqd
-
-                        # Step 3: Hold betas_old, betas_new, and sigma squared constant, calculate tau squared
-                        comp1 = 0.5 * (1 / sigsqd) * (
-                                    (betas_old[k][:]).dot(Sigma_old_inverse).dot(betas_old[k][:].transpose()) - (
-                            betas_old[k][:]).dot(Sigma_old_inverse).dot(mu_old))
-                        comp2 = 0.5 * (1 / sigsqd) * (-np.transpose(mu_old).dot(Sigma_old_inverse).dot(
-                            betas_old[k][:].transpose()) + np.transpose(mu_old).dot(Sigma_old_inverse).dot(mu_old))
-
-                        btau_star = comp1 + comp2 + btau
-
-                        tausqd = 1 / np.random.gamma(atau_star, 1 / btau_star)
-                        taus[k] = tausqd
-
-                        # Step 5: for BIC, calculate the Natural Log Likelihood
-                        comp1 = -(n / 2) * np.log(sigsqd)
-                        comp2 = yty - ytXo.dot(betas_old[k][:].transpose())
-                        comp3 = -(betas_old[k][:]).dot(Xoty) + (betas_old[k][:]).dot(XotXo).dot(betas_old[k][:].transpose())
-
-                        lik[k] = comp1 - 0.5 / sigsqd * (comp2 + comp3)
-
-                    # Calculate the evidence (BIC)
-                    ev = (mmtx + 1) * np.log(n) - 2 * max(lik)
-
-                    # Updated X matrix, not differentiated between old and new though
-                    X = X[:, 0:mmtx]
-
-                    betas = betas_old
-
-                    return betas, sigs, taus, X, ev
-
-                # Case 3) Give Strong Prior (Old Model), creating new terms
-                elif np.shape(mu_old)[1] < mmtx + 1:
-                    print('new')
-                    # seperate into a section with X_old and X_new based on the existing
-                    # parameters noted in Xin
-
-                    null, num_old_terms = np.shape(mu_old)
-
-                    length_old = num_old_terms
-                    length_new = mmtx - num_old_terms + 1
-
-                    X_old = X[:, 0:length_old]
-                    X_new = X[:, length_old: length_old + length_new]
-
-                    # initialize tausqd at the mode of its prior: the inverse of the mode of
-                    # sigma squared, such that the initial variance for the betas is 1
-                    # Start both at the mode of the prior
-                    tausqd = 1 / sigsqd0
-
-                    # Precompute Terms related to 'old' values
-                    XotXo = np.asmatrix(np.transpose(X_old).dot(X_old))
-
-                    Xoty = np.transpose(X_old).dot(data)
-
-                    Sigma_old_inverse = np.linalg.inv(Sigma_old)
-                    Sigma_old_inverse_post = XotXo + Sigma_old_inverse
-                    Sigma_old_post = np.linalg.inv(Sigma_old_inverse_post)
-
-                    # See the link https://stackoverflow.com/questions/8765310/scipy-linalg-eig-return-complex-eigenvalues-for-covariance-matrix
-                    Lamb_old, Q_old = eigh(
-                        XotXo + Sigma_old_inverse)  # using scipy eigh function to avoid generation of imaginary values due to numerical errors
-                    # Lamb, Q = LA.eig(XtX)
-
-                    # Lamb_old_inv = np.diag(1/Lamb_old)
-
-                    # betahat_old = Q_old.dot(Lamb_old_inv).dot(np.transpose(Q_old)).dot(Xoty)
-                    # This is sum squared error, not just squared error or L2 Norm
-                    # squerr_old = LA.norm(data - X_old.dot(betahat_old)) ** 2
-
-                    # Precompute Terms related to 'new' values
-                    XntXn = np.transpose(X_new).dot(X_new)
-
-                    Xnty = np.transpose(X_new).dot(data)
-
-                    # See the link https://stackoverflow.com/questions/8765310/scipy-linalg-eig-return-complex-eigenvalues-for-covariance-matrix
-                    Lamb_new, Q_new = eigh(
-                        XntXn)  # using scipy eigh function to avoid generation of imaginary values due to numerical errors
-                    # Lamb, Q = LA.eig(XtX)
-
-                    # Lamb_new_inv = np.diag(np.linalg.inv(Lamb_new))
-
-                    # betahat_new = Q_new.dot(Lamb_new_inv).dot(np.transpose(Q_new)).dot(Xnty)
-                    # This is sum squared error, not just squared error or L2 Norm
-                    # squerr_new = LA.norm(data - X_new.dot(betahat_new)) ** 2
-
-                    XotXn = np.transpose(X_old).dot(X_new)
-                    XntXo = np.transpose(X_new).dot(X_old)
-
-                    # Sigma_old_inverse = np.linalg.inv(Sigma_old)
-                    # Sigma_old_inverse_post = XotXo+Sigma_old_inverse
-                    # Sigma_old_post = np.linalg.inv(Sigma_old_inverse_post)
-                    # print('Sigma Old Post', Sigma_old_post)
-
-                    # Lamb_tausqd_old = np.diag(Lamb_old) + Sigma_old
-                    Lamb_tausqd_inv_old = np.diag(np.linalg.inv((np.diag(Lamb_old))))
-                    # print('Lamb_tausqd_old', np.shape(Lamb_tausqd_old))
-                    # print('Lamb_tausqd_inv_old', np.shape(Lamb_tausqd_inv_old))
-                    # print('Q_old', np.shape(Q_old))
-
-                    # Precompute terms for sigma squared and tau squared
-                    astar = a + len(data) / 2 + (mmtx + 1) / 2
-                    atau_star = atau + (length_new) / 2
-
-                    yty = np.transpose(data).dot(data)
-                    ytXo = np.transpose(data).dot(X_old)
-                    ytXn = np.transpose(data).dot(X_new)
-
-                    # Gibbs iterations
-
-                    betas_old = np.asmatrix(np.zeros((draws, num_old_terms)))
-                    betas_new = np.asmatrix(np.zeros((draws, mmtx - num_old_terms + 1)))
-                    sigs = np.zeros((draws, 1))
-                    taus = np.zeros((draws, 1))
-                    sigsqd = sigsqd0
-
-                    lik = np.zeros((draws, 1))
-                    n = len(data)
-
-                    mu_old = mu_old.transpose()
-
-                    for k in range(draws):
-                        # Step 1: Hold betas_new, sigma squared, and tau squared constant. Get betas_old
-
-                        # Mean of distribution
-                        mu_old_first_part = Xoty - XotXn.dot(betas_new[k - 1].transpose()) + Sigma_old_inverse.dot(mu_old)
-                        mu_old_post = Sigma_old_post.dot(mu_old_first_part)
-                        S_old = Q_old.dot((np.diag(Lamb_tausqd_inv_old) ** (1 / 2)))
-
-                        vec_old = np.random.normal(loc=0, scale=1, size=(length_old, 1))  # drawing from normal distribution
-                        betas_old[k][:] = np.transpose(mu_old_post + sigsqd ** (1 / 2) * (S_old).dot(vec_old))
-
-                        # Step 2: Hold betas_new, sigma squared, and tau squared constant. Get betas_old
-                        # This is to get the inverse of the new covariance
-                        Lamb_tausqd_new = np.diag(Lamb_new) + (1 / tausqd) * np.identity(length_new)
-                        Lamb_tausqd_inv_new = np.diag(np.linalg.inv(Lamb_tausqd_new))
-
-                        # Mean of distribution
-                        mu_new_first_part = Xnty - XntXo.dot(betas_old[k].transpose())
-                        Sigma_new_inverse_post = XntXn + (1 / tausqd) * np.identity(length_new)
-                        mu_new_post = (np.linalg.inv(Sigma_new_inverse_post)).dot(mu_new_first_part)
-                        S_new = Q_new.dot((np.diag(Lamb_tausqd_inv_new) ** (1 / 2)))
-
-                        vec_new = np.random.normal(loc=0, scale=1, size=(length_new, 1))  # drawing from normal distribution
-                        betas_new[k][:] = np.transpose(mu_new_post + sigsqd ** (1 / 2) * (S_new).dot(vec_new))
-
-                        # Step 3: Hold betas_old, betas_new, and tau squared constant, calculate sigma squared
-                        comp1 = 0.5 * (yty - ytXo.dot(betas_old[k][:].transpose()) - ytXn.dot(betas_new[k][:].transpose()))
-                        comp2 = 0.5 * (-(betas_old[k][:]).dot(Xoty) + (betas_old[k][:]).dot(XotXo).dot(
-                            betas_old[k][:].transpose()) + (betas_old[k][:]).dot(XotXn).dot(betas_new[k][:].transpose()))
-                        comp3 = 0.5 * (-(betas_new[k][:]).dot(Xnty) + (betas_new[k][:]).dot(XntXo).dot(
-                            betas_old[k][:].transpose()) + (betas_new[k][:]).dot(XntXn).dot(betas_new[k][:].transpose()))
-                        comp4 = 0.5 / tausqd * ((betas_new[k][:]).dot(betas_new[k][:].transpose()))
-                        comp5 = 0.5 * ((betas_old[k][:]).dot(Sigma_old_inverse).dot(betas_old[k][:].transpose()) - (
-                        betas_old[k][:]).dot(Sigma_old_inverse).dot(mu_old))
-                        comp6 = 0.5 * (-np.transpose(mu_old).dot(Sigma_old_inverse).dot(
-                            betas_old[k][:].transpose()) + np.transpose(mu_old).dot(Sigma_old_inverse).dot(mu_old))
-
-                        bstar = comp1 + comp2 + comp3 + comp4 + comp5 + comp6 + b
-                        # Returning a 'not a number' constant if bstar is negative, which would
-                        # cause np.random.gamma to return a ValueError
-                        if bstar < 0:
-                            sigsqd = math.nan
-                        else:
-                            sigsqd = 1 / np.random.gamma(astar, 1 / bstar)
-
-                        sigs[k] = sigsqd
-
-                        # Step 4: Hold betas_old, betas_new, and sigma squared constant, calculate tau squared
-                        btau_star = (1 / (2 * sigsqd)) * (betas_new[k][:].dot(betas_new[k][:].transpose())) + btau
-
-                        tausqd = 1 / np.random.gamma(atau_star, 1 / btau_star)
-                        taus[k] = tausqd
-
-                        # Step 5: for BIC, calculate the Natural Log Likelihood
-                        comp1 = -(n / 2) * np.log(sigsqd)
-                        comp2 = yty - ytXo.dot(betas_old[k][:].transpose()) - ytXn.dot(betas_new[k][:].transpose())
-                        comp3 = -(betas_old[k][:]).dot(Xoty) + (betas_old[k][:]).dot(XotXo).dot(
-                            betas_old[k][:].transpose()) + (betas_old[k][:]).dot(XotXn).dot(betas_new[k][:].transpose())
-                        comp4 = -(betas_new[k][:]).dot(Xnty) + (betas_new[k][:]).dot(XntXo).dot(
-                            betas_old[k][:].transpose()) + (betas_new[k][:]).dot(XntXn).dot(betas_new[k][:].transpose())
-
-                        lik[k] = comp1 - 0.5 / sigsqd * (comp2 + comp3 + comp4)
-
-                    # Calculate the evidence (BIC)
-                    ev = (mmtx + 1) * np.log(n) - 2 * max(lik)
-
-                    # Updated X matrix, not differentiated between old and new though
-                    X = X[:, 0:mmtx]
-
-                    betas = np.concatenate((betas_old, betas_new), axis=1)
-
-                    return betas, sigs, taus, X, ev
-
-
-                # Case 4) Something unexpected happens
-                else:
-                    print('Error: No appropriate cases for evaluation found.')
-                    return
-
-            # Check if initial model of updated
-            [model, mu_old, sigma_old] = modelBuilder()
-
-            # Prepare phind and xsm if using cubic splines, else match variable names required for gibbs argument
-            if self.kernel == self.kernels[0]:  # == 'Cubic Splines':
-                _, phind, xsm = self._inputs_to_phind(inputs)  # ..., phis=self.phis, kernel=self.kernel) already true
-            elif self.kernel == self.kernels[1]:  # == 'Bernoulli Polynomials':
-                phind = None
-                xsm = inputs
-
-
-            # 'n' is the number of datapoints whereas 'm' is the number of inputs
-            n, m = np.shape(inputs)
-            mrel = n
-            damtx = []
-            evs = []
-
-            # Conversion of Lines 79-100 of emulator_Xin.m
-            if np.logical_not(
-                    all([isinstance(index, int) for index in relats_in])):  # checks relats to see if it's an array
-                if sum(np.logical_not(relats_in)).all():
-                    relats = np.zeros((sum(np.logical_not(relats_in)), m))
-                    ind = 1
-                    for i in range(0, m):
-                        if np.logical_not(relats_in[i]):
-                            relats[ind][i] = 1
-                            ind = ind + 1
-                    ind_in = m + 1
-                    for i in range(0, m - 1):
-                        for j in range(i + 1, m):
-                            if np.logical_not(relats_in[ind_in]):
-                                relats[ind][i] = 1
-                                relats[ind][j] = 1
-                                ind = ind + 1
-                        ind_in = ind_in + 1
-                mrel = sum(np.logical_not(relats_in)).all()
-            else:
-                mrel = sum(np.logical_not(relats_in))
-
-            # Define the number of terms the interaction matrix needs
-            if np.size(mu_old) == 0:
-                num_old_terms = 0
-            else:
-                null, num_old_terms = np.shape(mu_old)
-
-            # End conversion
-
-            # 'ind' is an integer which controls the development of new terms
-            ind = 1
-            greater = 0
-            finished = 0
-            X = []
-
-            while True:
-                # first we have to come up with all combinations of 'm' integers that
-                # sums up to ind (by twos since we only do two-way interactions)
-                if ind == 1:
-                    i_list = [0]
-                else:
-                    i_list = np.arange(0, math.floor(ind / 2) + 0.1, 1)
-                    i_list = i_list[::-1]
-                    # adding 0.1 to correct index list generation using floor function
-
-                for i in i_list:
-
-                    if m > 1:
-                        vecs = np.zeros(m)
-                        vecs[0] = ind - i
-                        vecs[1] = i
-                        vecs = np.unique(perms(vecs), axis=0)
-
-                        killrow = []
-                        for t in range(mrel):
-                            for iter in range(vecs.shape[0]):
-                                if np.array_equal(relats_in[t, :].ravel().nonzero(), vecs[iter, :].ravel().nonzero()):
-                                    killrow.append(iter)
-                        vecs = np.delete(vecs, killrow, 0)
-
-                    else:
-                        vecs = ind
-
-                    if np.size(damtx) == 0:
-                        damtx = vecs
-                    else:
-                        if np.shape(damtx) == () or np.shape(vecs) == ():  # part of fix for single input model
-                            if np.shape(damtx) == ():
-                                damtx = np.array([damtx, vecs])
-                                damtx = np.reshape(damtx, [len(damtx), 1])
-                            else:
-                                damtx = np.append(damtx, vecs)
-                                damtx = np.reshape(damtx, [len(damtx), 1])
-                        else:
-                            damtx = np.concatenate((damtx, vecs), axis=0)
-
-                    interaction_matrix_length, null = np.shape(damtx)
-
-                    if num_old_terms - 1 <= interaction_matrix_length:  # Make sure number of terms is appropriate
-
-                        betas, null, null, X, ev \
-                            = gibbs_Xin_update(sigsqd0, inputs, data, phis, X, damtx, a, b, atau \
-                                               , btau, phind, xsm, mu_old, sigma_old, draws=draws)
-
-                        # Boolean implementation of the AIC if passed as 'True'
-                        if aic:
-                            if np.shape(damtx) == ():  # for single input models
-                                dam = 1
-                            else:
-                                dam, null = np.shape(damtx)
-
-                            ev = ev + (2 - np.log(n)) * dam
-
-                        print(ind,ev)
-
-                        # Keep running list of the evidence values for the sampling
-                        if np.size(evs) == 0:
-                            evs = [ev]
-                        else:
-                            evs = np.concatenate((evs, [ev]))
-
-                        # ev (evidence) is the BIC and the smaller the better
-
-                        if ev == np.min(evs):
-                            betas_best = betas
-                            mtx = damtx
-                            greater = 1
-
-                        elif greater <= tolerance:
-                            greater = greater + 1
-
-                        else:
-                            finished = 1
-                            self.built = True
-                            break
-
-                        if m == 1:
-                            break
-                if finished != 0:
-                    break
-
-                ind = ind + 1
-
-                if ind > len(phis):
-                    break
-
-            # Implementation of 'gimme' feature
-            if gimmie:
-                betas_best = betas
-                mtx = damtx
-
-            return betas_best, mtx, evs
-
-    # [END] End of UPDATE Code.
-    # =================================
 
     def get_Jacobian(self):
         '''Wrapper calling 'evaluate', to obtain the Jacobian matrix of the FoKL model with respect to beta coefficients.'''

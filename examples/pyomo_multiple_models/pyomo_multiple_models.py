@@ -60,8 +60,8 @@ def main():
         model_G.save(os.path.join(dir, 'model_G.fokl'))
 
     # Validation of models:
-    model_Cp.coverage3(plot=True, xaxis=0, xlabel='T (K)', ylabel='Cp', title="Validation of 'model_Cp'")
-    model_G.coverage3(plot=True, xaxis=0, xlabel='T (K)', ylabel='G', title="Validation of 'model_G'")
+    model_Cp.plot(xaxis=0, xlabel='T (K)', ylabel='Cp', title="Validation of 'model_Cp'")
+    model_G.plot(xaxis=0, xlabel='T (K)', ylabel='G', title="Validation of 'model_G'")
 
     # Embed GP's in Pyomo model:
     m = fokl_to_pyomo([model_Cp, model_G], [['T'], ['T', 'Cp']], ['Cp', 'G'])
